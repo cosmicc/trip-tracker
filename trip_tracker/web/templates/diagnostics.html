@@ -687,7 +687,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
     <div>
       <h2>Cloudflare Blocked IPs</h2>
       <p class="panel-meta">
-        {{ showing_meta(cloudflare_ip_blocks_page) }} app-managed Cloudflare zone IP Access Rule blocks.
+        {{ showing_meta(cloudflare_ip_blocks_page) }} app-managed Cloudflare blocks. New blocks apply to the web interface only.
       </p>
     </div>
     {{ pagination_controls(cloudflare_ip_blocks_page, "cloudflare_blocks_page", "cloudflare-blocked-ips", "Cloudflare blocked IP pages") }}
@@ -743,7 +743,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         <th>Source</th>
         <th>Reason</th>
         <th>Created</th>
-        <th>Rule ID</th>
+        <th>List item</th>
         <th>Remove</th>
       </tr>
     </thead>
@@ -758,7 +758,13 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         </td>
         <td>{{ block.reason or "-" }}</td>
         <td>{{ block.created_at|local_datetime }}</td>
-        <td><code>{{ block.cloudflare_rule_id }}</code></td>
+        <td>
+          {% if block.cloudflare_rule_id.startswith("waf:") %}
+          <code>{{ block.cloudflare_rule_id.split(":")[-1] }}</code>
+          {% else %}
+          Legacy zone rule — review in Cloudflare <code>{{ block.cloudflare_rule_id }}</code>
+          {% endif %}
+        </td>
         <td>
           <form method="post" action="/diagnostics/cloudflare-blocks/unblock">
             <input type="hidden" name="ip_address" value="{{ block.ip_address }}">

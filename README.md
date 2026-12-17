@@ -5,7 +5,7 @@ stores them in PostgreSQL, lets you review and edit generated waypoint work trip
 monthly mileage and expense PDF logs.
 
 Upgrading an existing deployment from 1.4.4 or earlier requires coordinated database, storage,
-service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.4.
+service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.5.
 
 ## Current Scope
 
@@ -143,8 +143,8 @@ Docker Swarm deployments use [docker-stack.yml](docker-stack.yml) instead of `do
 Swarm cannot build images, use Compose profiles, or keep the normal Compose loopback-only port
 binding. The `Build and publish Swarm images` GitHub workflow publishes versioned, `latest`, and
 commit-SHA app and nginx images to GHCR. Set `APP_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-app:1.5.4` and `NGINX_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-nginx:1.5.4` through Portainer or the shell, and deploy the base
+`ghcr.io/cosmicc/trip-tracker-app:1.5.5` and `NGINX_IMAGE` to
+`ghcr.io/cosmicc/trip-tracker-nginx:1.5.5` through Portainer or the shell, and deploy the base
 stack for remote PostgreSQL. Add
 [docker-stack.local-postgres.yml](docker-stack.local-postgres.yml) only when the bundled
 PostgreSQL service should be part of the Swarm stack. In Swarm, configure the Cloudflare Tunnel
@@ -189,7 +189,9 @@ internal container health checks.
 ## Browser sign-in
 
 **Upgrading from 1.5.3?** Read the [login upgrade steps](INSTALL.md#browser-login-and-upgrade)
-before deploying. Deploy both 1.5.4 images together.
+before deploying. Deploy both 1.5.5 images together.
+If you use IP blocking, [switch to the browser-only WAF rule](INSTALL.md#cloudflare-browser-blocks)
+and replace the old token before redeploying.
 All browsers must sign in again. OwnTracks keeps its existing URL, credentials and encryption key.
 
 Use the public HTTPS address, a unique random `SECRET_KEY`, and the generated web credentials.
@@ -463,7 +465,10 @@ PASSKEY_RP_ID=
 PASSKEY_ORIGIN=
 CLOUDFLARE_IP_BLOCKING_ENABLED=false
 CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ACCOUNT_ID=
 CLOUDFLARE_ZONE_ID=
+CLOUDFLARE_WEB_HOSTNAME=
+CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
 PUSHOVER_ENABLED=false
@@ -499,18 +504,11 @@ Docker Compose passes `LOCAL_TIMEZONE` through as the container `TZ` value for t
 For required secrets, HTTPS, passkey settings and lockouts, see
 [Browser login and upgrade](INSTALL.md#browser-login-and-upgrade).
 
-When `CLOUDFLARE_IP_BLOCKING_ENABLED=true`, Diagnostics can create and remove app-managed
-Cloudflare zone IP Access Rule blocks using `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID`.
-`CLOUDFLARE_API_TOKEN` must be a Cloudflare API token with `Account Firewall Access Rules Write`
-access for the configured zone; do not use `CLOUDFLARED_TUNNEL_TOKEN` or a Global API Key in that
-field.
-With trusted connectors configured, `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS` controls
-automatic blocking of verified visitor IPs. Successful login resets the failure count.
-The Cloudflare blocked-IP card also accepts a manual valid IP address plus a required reason, shows
-manual or automatic source pills with the block reason in the app-managed block list, and removes
-both the Cloudflare rule and local list row when you remove the block.
-Set `CLOUDFLARE_IP_BLOCK_ALLOWLIST` to comma-separated trusted IPs or CIDRs that should never be
-blocked by the app.
+Manual and automatic browser IP blocks use a dedicated Cloudflare list. Before enabling
+`CLOUDFLARE_IP_BLOCKING_ENABLED`, follow [Cloudflare browser blocks](INSTALL.md#cloudflare-browser-blocks).
+The rule excludes all four OwnTracks upload paths. Automatic blocking requires trusted peers
+and a verified visitor IP. A successful login resets that visitor's failure count.
+
 Set `PUSHOVER_ENABLED=true`, `PUSHOVER_TOKEN` to the Pushover app API token, and `PUSHOVER_USER`
 to the Pushover user/group key to receive app-health notifications. `PUSHOVER_APP_KEY` and
 `PUSHOVER_USER_KEY` are accepted aliases. The monitor watches PostgreSQL availability and

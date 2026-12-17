@@ -124,7 +124,10 @@ PASSKEY_RP_ID=
 PASSKEY_ORIGIN=
 CLOUDFLARE_IP_BLOCKING_ENABLED=false
 CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ACCOUNT_ID=
 CLOUDFLARE_ZONE_ID=
+CLOUDFLARE_WEB_HOSTNAME=
+CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
 PUSHOVER_ENABLED=false
@@ -204,7 +207,7 @@ still receive machine-readable responses from the app.
 
 1. Keep a private backup and verify access to the deployment settings and current web password.
    Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
-   [1.5.4 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   [1.5.5 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
    and restrict direct access to both services to trusted workloads.
 2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
    existing installation, generate a replacement in a password manager without regenerating
@@ -284,11 +287,7 @@ to nginx also fail without a verified address. Before relying on filtering, chec
 and a denied browser network and compare your successful login IP in Diagnostics. These
 controls leave the four OwnTracks POST paths and their retry responses unchanged.
 
-The optional [Cloudflare IP Access rules](https://developers.cloudflare.com/waf/tools/ip-access-rules/)
-created by this app apply to the zone. A blocked address can also lose OwnTracks access.
-Leave `CLOUDFLARE_IP_BLOCKING_ENABLED=false` if phones can share a browser IP that might be
-blocked. Existing rules remain active until removed. A failed security confirmation or
-a locked-out retry does not create a block.
+See [Cloudflare browser blocks](#cloudflare-browser-blocks) for the optional WAF setup.
 
 `WEB_LOGIN_MAX_ATTEMPTS` and `WEB_LOGIN_LOCKOUT_SECONDS` default to five failed attempts and
 a five-minute lockout. With verified addresses, password and passkey checks share a visitor
@@ -296,6 +295,48 @@ budget. nginx limits authentication traffic to 20 requests per second overall wi
 of 40, plus 2 per second per verified address with a burst of 12. It caps password login
 bodies at 16 KiB and passkey and session management requests at 64 KiB. The larger backup
 upload allowance remains separate.
+
+### Cloudflare browser blocks
+
+Version 1.5.5 replaces zone-wide IP Access Rules for **both** automatic and manual blocks.
+Older releases can still create broad blocks while running. Before upgrading, review any old
+Trip Tracker rules and remove unwanted ones through the old Diagnostics page. Old rules
+persist independently. The new app never changes them, even after a backup restore.
+
+1. Create a dedicated Cloudflare account [IP list](https://developers.cloudflare.com/waf/tools/lists/)
+   named `trip_tracker_web_blocks`. Keep it empty initially and never reuse it in another rule.
+2. Add one enabled **Block** custom rule on the zone. Replace only the example hostname in
+   this expression. Use the expression editor to preserve the exact paths.
+
+```text
+(http.host eq "trips.example.com" and ip.src in $trip_tracker_web_blocks and not (http.request.uri.path in {"/api/owntracks" "/api/owntracks/" "/api/pub" "/api/pub/"}))
+```
+
+3. Set `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID` and `CLOUDFLARE_IP_LIST_ID` to their
+   32-character IDs. Set `CLOUDFLARE_WEB_HOSTNAME` to the same hostname as the rule, without
+   a scheme, port or path. Provide a dedicated `CLOUDFLARE_API_TOKEN` with
+   [Account Filter Lists Edit](https://developers.cloudflare.com/api/rules/lists/items/methods/create/)
+   for this account and [Zone WAF Read](https://developers.cloudflare.com/waf/custom-rules/custom-rulesets/)
+   for this zone. Keep it separate from the tunnel token. No firewall edit permission is
+   needed. The token can modify other lists on that account, so protect it as a secret.
+   Before adding an IP, the app checks the zone's custom rules for exactly one enabled
+   Block rule using this list and the exact expression above. Any change, even formatting,
+   can stop new blocks. The app can still remove its own entries after a rule change.
+4. Enable `CLOUDFLARE_IP_BLOCKING_ENABLED=true` on the new app. Set
+   `CLOUDFLARE_IP_BLOCK_ALLOWLIST` to trusted IPs or CIDRs separated by commas.
+   Automatic blocking starts at `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS` consecutive
+   failed sign-ins from a verified visitor. Locked-out retries and failed security
+   confirmations do not create blocks. Configure the same trusted peers on both services.
+5. After deploying, compare a successful login IP in Diagnostics with your public IP. Add and
+   remove a reserved test IP such as `192.0.2.123` in Diagnostics and verify the matching list
+   entry appears and disappears. Confirm recent OwnTracks uploads continue.
+
+The path check ignores query strings. It excludes upload requests from this rule only.
+Other Cloudflare rules, nginx restrictions and OwnTracks authentication remain in effect.
+The app keeps manual reasons locally and changes one list item at a time. If an update
+times out, check the list before retrying. Review historical zone rule IDs separately.
+To stop enforcement, disable this custom rule and turn off the app flag. The flag alone
+does not remove existing entries. Keep blocking disabled if rolling back to an older app.
 
 ## Start The Stack
 
@@ -416,11 +457,11 @@ commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both im
 in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
 ```
 
-When upgrading from 1.5.3, refresh [docker-stack.yml](docker-stack.yml) from the 1.5.4 release.
+When upgrading from 1.5.3 or 1.5.4, refresh [docker-stack.yml](docker-stack.yml) from the 1.5.5 release.
 Keep the existing stack name, PostgreSQL configuration, mounts, OwnTracks settings and tunnel.
 If your stack is customized, merge these entries into the existing service environment mappings.
 Portainer variables only reach a container when the stack file passes them through.
@@ -429,6 +470,10 @@ Portainer variables only reach a container when the stack file passes them throu
 services:
   ttapp:
     environment:
+      CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:-}"
+      CLOUDFLARE_ZONE_ID: "${CLOUDFLARE_ZONE_ID:-}"
+      CLOUDFLARE_WEB_HOSTNAME: "${CLOUDFLARE_WEB_HOSTNAME:-}"
+      CLOUDFLARE_IP_LIST_ID: "${CLOUDFLARE_IP_LIST_ID:-}"
       WEB_SESSION_COOKIE_SECURE: "${WEB_SESSION_COOKIE_SECURE:-true}"
       WEB_SESSION_IDLE_SECONDS: "${WEB_SESSION_IDLE_SECONDS:-86400}"
       WEB_SESSION_MAX_SECONDS: "${WEB_SESSION_MAX_SECONDS:-1209600}"
@@ -454,8 +499,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -463,8 +508,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```
@@ -670,7 +715,10 @@ PASSKEY_RP_ID=
 PASSKEY_ORIGIN=
 CLOUDFLARE_IP_BLOCKING_ENABLED=false
 CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_ACCOUNT_ID=
 CLOUDFLARE_ZONE_ID=
+CLOUDFLARE_WEB_HOSTNAME=
+CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
 PUSHOVER_ENABLED=false
@@ -707,19 +755,11 @@ Diagnostics shows successful logins, failures and temporary lockouts from Postgr
 records. New failures omit the submitted username and password length. Historical audit
 records remain readable. Raw submitted passwords are never stored.
 
-When `CLOUDFLARE_IP_BLOCKING_ENABLED=true`, Diagnostics can create and remove app-managed
-Cloudflare zone IP Access Rule blocks using `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID`.
-`CLOUDFLARE_API_TOKEN` must be a Cloudflare API token with `Account Firewall Access Rules Write`
-access for the configured zone; do not use `CLOUDFLARED_TUNNEL_TOKEN` or a Global API Key in that
-field.
-Automatic blocking requires trusted tunnel peers and a verified visitor IP. When enabled,
-the app blocks that IP after `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`
-consecutive failed web-login attempts. A successful login from that IP resets the consecutive
-failure count. The Cloudflare blocked-IP card can also send a manually entered valid IP address
-with a required reason, then shows the reason with an Auto or Manual source pill in the app-managed
-list. Removing a block from the list removes both the Cloudflare rule and the local app-managed
-row. Set `CLOUDFLARE_IP_BLOCK_ALLOWLIST` to comma-separated trusted IPs or CIDRs that
-should never be blocked by this app.
+Manual and automatic browser IP blocks use a dedicated Cloudflare list. Before enabling
+`CLOUDFLARE_IP_BLOCKING_ENABLED`, follow [Cloudflare browser blocks](#cloudflare-browser-blocks).
+The rule excludes all four OwnTracks upload paths. Automatic blocking requires trusted peers
+and a verified visitor IP. A successful login resets that visitor's failure count.
+
 Set `PUSHOVER_ENABLED=true`, `PUSHOVER_TOKEN` to your Pushover app API token, and `PUSHOVER_USER`
 to your user/group key to receive app-health notifications. `PUSHOVER_APP_KEY` and
 `PUSHOVER_USER_KEY` are accepted aliases. The app watches database availability and latency,

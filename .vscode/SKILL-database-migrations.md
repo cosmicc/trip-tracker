@@ -205,8 +205,8 @@ def downgrade() -> None:
 - Indexes the `(origin, destination, started_at, ended_at)` tuple
 
 **CloudflareIPBlock** (`cloudflare_ip_blocks` table)
-- App-managed Cloudflare zone IP Access Rule blocks for failed-login IPs
-- Stores the Cloudflare rule ID so unblock actions remove only rules this app created
+- Manual and automatic browser blocks using a dedicated Cloudflare WAF list
+- Stores `waf:<list_id>:<item_id>` in `cloudflare_rule_id`. Preserve unprefixed legacy IDs in backups and never use them for list mutations.
 
 **HiddenLoginFailure** (`hidden_login_failures` table)
 - Diagnostics-only suppression list for failed-login audit entry IDs

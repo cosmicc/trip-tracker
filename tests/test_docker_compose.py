@@ -281,3 +281,17 @@ def test_swarm_image_workflow_publishes_versioned_and_immutable_tags() -> None:
     assert "type=raw,value=latest" in workflow_text
     assert "type=raw,value=${{ steps.version.outputs.version }}" in workflow_text
     assert "type=sha,prefix=sha-,format=long" in workflow_text
+
+
+def test_cloudflare_list_credentials_only_reach_app() -> None:
+    """No zone-wide block configuration or WAF credentials on the tunnel."""
+    for path in (COMPOSE_FILE, STACK_FILE):
+        config = path.read_text()
+        for key in (
+            "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_IP_LIST_ID", "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ZONE_ID", "CLOUDFLARE_WEB_HOSTNAME",
+        ):
+            assert f'{key}: "${{{key}:-}}"' in _service_block(config, "ttapp")
+            assert key not in _service_block(config, "ttnginx")
+            assert key not in _service_block(config, "cloudflared")
+            assert f"{key}=" in DOCKER_ENV_FILE.read_text().splitlines()

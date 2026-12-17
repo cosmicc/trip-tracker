@@ -352,7 +352,7 @@ class OwnTracksMonthlySummary(Base):
 
 
 class CloudflareIPBlock(Base):
-    """App-managed Cloudflare zone IP Access Rule block."""
+    """Browser IP block with a list-scoped item ID or a historical zone rule ID."""
 
     __tablename__ = "cloudflare_ip_blocks"
 

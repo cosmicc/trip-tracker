@@ -38,9 +38,7 @@ from trip_tracker.models import (
 from trip_tracker.services.app_health import AppHealthIssue, AppHealthSnapshot
 from trip_tracker.services.backups import create_automatic_backup, list_automatic_backup_files
 from trip_tracker.services.cloudflare_blocks import (
-    CloudflareAccessRule,
-    CloudflareBlockError,
-    create_cloudflare_ip_block,
+    CloudflareListItem,
     ip_is_allowlisted,
 )
 from trip_tracker.services.diagnostics import (
@@ -77,6 +75,7 @@ from trip_tracker.web.routes import (
 )
 
 TEST_SECRET_KEY = "test-secret-key-for-web-session-signing"
+TEST_LIST_REFERENCE = "waf:" + "b" * 32 + ":" + "c" * 32
 
 
 def _runtime_status(
@@ -2227,15 +2226,19 @@ def test_web_login_auto_blocks_cloudflare_ip_after_five_consecutive_failures(
         web_login_max_attempts=10,
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
         cloudflare_auto_block_failed_login_attempts=5,
     )
     created_blocks: list[str] = []
 
-    def fake_create_cloudflare_ip_block(ip_address: str, *, note: str, settings: Settings):
+    def fake_create_cloudflare_ip_block(ip_address: str, *, settings: Settings):
         created_blocks.append(ip_address)
-        assert "5 consecutive failed web login attempts" in note
-        return CloudflareAccessRule(rule_id="cf-rule-1", ip_address=ip_address)
+        return CloudflareListItem(
+            rule_id=TEST_LIST_REFERENCE, ip_address=ip_address
+        )
 
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
@@ -2265,7 +2268,7 @@ def test_web_login_auto_blocks_cloudflare_ip_after_five_consecutive_failures(
             block = db.scalar(select(CloudflareIPBlock))
             assert block is not None
             assert block.ip_address == "198.51.100.55"
-            assert block.cloudflare_rule_id == "cf-rule-1"
+            assert block.cloudflare_rule_id == TEST_LIST_REFERENCE
             assert block.source == "automatic"
             assert block.reason == "5 consecutive failed web login attempts"
             assert block.failure_count == 5
@@ -2285,15 +2288,19 @@ def test_verified_visitor_controls_auto_block(
         web_login_max_attempts=10,
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
         cloudflare_auto_block_failed_login_attempts=2,
     )
     created_blocks: list[str] = []
 
-    def fake_create_cloudflare_ip_block(ip_address: str, *, note: str, settings: Settings):
+    def fake_create_cloudflare_ip_block(ip_address: str, *, settings: Settings):
         created_blocks.append(ip_address)
-        assert "2 consecutive failed web login attempts" in note
-        return CloudflareAccessRule(rule_id="cf-rule-1", ip_address=ip_address)
+        return CloudflareListItem(
+            rule_id=TEST_LIST_REFERENCE, ip_address=ip_address
+        )
 
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
@@ -2341,12 +2348,15 @@ def test_successful_web_login_resets_consecutive_failures_before_auto_block(
         web_login_max_attempts=10,
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
         cloudflare_auto_block_failed_login_attempts=5,
     )
 
-    def fail_create_cloudflare_ip_block(ip_address: str, *, note: str, settings: Settings):
-        raise AssertionError(f"unexpected block for {ip_address}: {note}")
+    def fail_create_cloudflare_ip_block(ip_address: str, *, settings: Settings):
+        raise AssertionError(f"unexpected block for {ip_address}")
 
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
@@ -2414,88 +2424,6 @@ def test_cloudflare_ip_block_allowlist_matches_ips_and_cidrs() -> None:
     assert ip_is_allowlisted("198.51.100.20", settings)
     assert ip_is_allowlisted("203.0.113.44", settings)
     assert not ip_is_allowlisted("198.51.100.21", settings)
-
-
-def test_create_cloudflare_ip_block_sends_zone_access_rule_payload(monkeypatch) -> None:
-    settings = Settings(
-        database_url="sqlite://",
-        cloudflare_ip_blocking_enabled=True,
-        cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
-    )
-    captured_request = {}
-
-    class FakeResponse:
-        status_code = 200
-
-        @staticmethod
-        def json():
-            return {"success": True, "result": {"id": "rule-123"}}
-
-    def fake_post(url, *, headers, json, timeout):
-        captured_request["url"] = url
-        captured_request["headers"] = headers
-        captured_request["json"] = json
-        captured_request["timeout"] = timeout
-        return FakeResponse()
-
-    monkeypatch.setattr("trip_tracker.services.cloudflare_blocks.httpx.post", fake_post)
-
-    result = create_cloudflare_ip_block(
-        "203.0.113.44",
-        note="Trip Tracker manual block",
-        settings=settings,
-    )
-
-    assert result.rule_id == "rule-123"
-    assert captured_request["url"].endswith(
-        "/zones/test-zone/firewall/access_rules/rules"
-    )
-    assert captured_request["headers"]["Authorization"] == "Bearer test-token"
-    assert captured_request["json"] == {
-        "mode": "block",
-        "configuration": {"target": "ip", "value": "203.0.113.44"},
-        "notes": "Trip Tracker manual block",
-    }
-
-
-def test_create_cloudflare_ip_block_explains_authentication_error(monkeypatch) -> None:
-    settings = Settings(
-        database_url="sqlite://",
-        cloudflare_ip_blocking_enabled=True,
-        cloudflare_api_token="bad-token",
-        cloudflare_zone_id="test-zone",
-    )
-
-    class FakeResponse:
-        status_code = 403
-
-        @staticmethod
-        def json():
-            return {
-                "success": False,
-                "errors": [{"code": 10000, "message": "Authentication error"}],
-            }
-
-    def fake_post(url, *, headers, json, timeout):
-        return FakeResponse()
-
-    monkeypatch.setattr("trip_tracker.services.cloudflare_blocks.httpx.post", fake_post)
-
-    try:
-        create_cloudflare_ip_block(
-            "203.0.113.44",
-            note="Trip Tracker manual block",
-            settings=settings,
-        )
-    except CloudflareBlockError as exc:
-        message = str(exc)
-    else:
-        raise AssertionError("Expected CloudflareBlockError for rejected credentials.")
-
-    assert "Cloudflare rejected the API credentials" in message
-    assert "CLOUDFLARE_API_TOKEN" in message
-    assert "CLOUDFLARED_TUNNEL_TOKEN" in message
 
 
 def test_waypoints_page_paginates_twenty_per_page() -> None:
@@ -2936,7 +2864,10 @@ def test_diagnostics_failed_login_block_button_uses_resolved_client_ip(
         database_url="sqlite://",
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="token",
-        cloudflare_zone_id="zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
     )
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
     client, session_factory = _test_client_session()
@@ -3146,16 +3077,21 @@ def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_bloc
         web_login_password="secret-password",
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
     )
     deleted_rule_ids: list[str] = []
 
-    def fake_create_cloudflare_ip_block(ip_address: str, *, note: str, settings: Settings):
+    def fake_create_cloudflare_ip_block(ip_address: str, *, settings: Settings):
         assert ip_address == "203.0.113.20"
-        assert "Diagnostics failed-login row block button" in note
-        return CloudflareAccessRule(rule_id="cf-manual-rule", ip_address=ip_address)
+        return CloudflareListItem(
+            rule_id=TEST_LIST_REFERENCE, ip_address=ip_address
+        )
 
-    def fake_delete_cloudflare_ip_block(rule_id: str, *, settings: Settings):
+    def fake_delete_cloudflare_ip_block(rule_id: str, *, ip_address: str, settings: Settings):
+        assert ip_address == "203.0.113.20"
         deleted_rule_ids.append(rule_id)
 
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
@@ -3197,12 +3133,14 @@ def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_bloc
             block = db.scalar(select(CloudflareIPBlock))
             assert block is not None
             assert block.ip_address == "203.0.113.20"
-            assert block.cloudflare_rule_id == "cf-manual-rule"
+            assert block.cloudflare_rule_id == TEST_LIST_REFERENCE
+            assert "Diagnostics failed-login row block button" in block.notes
             assert block.source == "manual"
 
         blocked_response = client.get("/diagnostics")
         assert "Cloudflare Blocked IPs" in blocked_response.text
-        assert "cf-manual-rule" in blocked_response.text
+        assert "c" * 32 in blocked_response.text
+        assert "Legacy zone rule" not in blocked_response.text
         assert 'aria-label="Unblock IP at Cloudflare"' in blocked_response.text
         assert ">On</button>" in blocked_response.text
 
@@ -3212,7 +3150,7 @@ def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_bloc
             follow_redirects=False,
         )
         assert unblock_response.status_code == 303
-        assert deleted_rule_ids == ["cf-manual-rule"]
+        assert deleted_rule_ids == [TEST_LIST_REFERENCE]
         with session_factory() as db:
             assert db.scalar(select(CloudflareIPBlock)) is None
     finally:
@@ -3229,14 +3167,17 @@ def test_diagnostics_manual_cloudflare_block_form_validates_and_records_reason(
         web_login_password="secret-password",
         cloudflare_ip_blocking_enabled=True,
         cloudflare_api_token="test-token",
-        cloudflare_zone_id="test-zone",
+        cloudflare_account_id="a" * 32,
+        cloudflare_zone_id="e" * 32,
+        cloudflare_web_hostname="trips.example.com",
+        cloudflare_ip_list_id="b" * 32,
     )
-    created_requests: list[tuple[str, str]] = []
+    created_requests: list[str] = []
 
-    def fake_create_cloudflare_ip_block(ip_address: str, *, note: str, settings: Settings):
-        created_requests.append((ip_address, note))
-        return CloudflareAccessRule(
-            rule_id=f"rule-{ip_address.replace('.', '-')}",
+    def fake_create_cloudflare_ip_block(ip_address: str, *, settings: Settings):
+        created_requests.append(ip_address)
+        return CloudflareListItem(
+            rule_id=TEST_LIST_REFERENCE,
             ip_address=ip_address,
         )
 
@@ -3305,26 +3246,22 @@ def test_diagnostics_manual_cloudflare_block_form_validates_and_records_reason(
         )
         assert block_response.status_code == 303
         assert block_response.headers["location"].endswith("#cloudflare-blocked-ips")
-        assert created_requests == [
-            (
-                "198.51.100.77",
-                "Trip Tracker manual block: Manual abuse report",
-            )
-        ]
+        assert created_requests == ["198.51.100.77"]
         with session_factory() as db:
             block = db.scalar(select(CloudflareIPBlock))
             assert block is not None
             assert block.ip_address == "198.51.100.77"
             assert block.reason == "Manual abuse report"
+            assert block.notes == "Trip Tracker manual block: Manual abuse report"
             assert block.source == "manual"
-            assert block.cloudflare_rule_id == "rule-198-51-100-77"
+            assert block.cloudflare_rule_id == TEST_LIST_REFERENCE
 
         blocked_response = client.get("/diagnostics")
         assert "198.51.100.77" in blocked_response.text
         assert "Manual abuse report" in blocked_response.text
         assert '<span class="pill block-source-pill manual">' in blocked_response.text
         assert "Manual" in blocked_response.text
-        assert "rule-198-51-100-77" in blocked_response.text
+        assert "c" * 32 in blocked_response.text
         assert 'aria-label="Remove Cloudflare block"' in blocked_response.text
     finally:
         app.dependency_overrides.clear()

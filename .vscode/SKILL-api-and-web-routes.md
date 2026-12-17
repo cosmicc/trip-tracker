@@ -684,15 +684,17 @@ System Status rows, using green below `APP_HEALTH_DB_LATENCY_WARNING_MS`, yellow
 warning threshold or when unavailable, and red at or above `APP_HEALTH_DB_LATENCY_CRITICAL_MS`.
 The app-health banner appears above this card group only when the shared snapshot reports warning
 or critical issues.
+Keep the fixed browser WAF rule in INSTALL.md aligned with all nginx OwnTracks aliases.
+Never create zone-wide rules or replace a whole list. Confirm list operations before saving.
 Cloudflare block/unblock controls should only create and remove app-managed rows in
 `cloudflare_ip_blocks`; do not touch unrelated Cloudflare rules. Validate manual IP entries before
 calling Cloudflare, require a block reason, show each reason in the blocked-IP table, and keep each
-row's remove action deleting both the Cloudflare rule and the local row. The failed-login row block
+row's remove action deleting both the verified list item and the local row. The failed-login row block
 button must post the effective client IP shown in the failed-login Client IP column.
 Automatic blocks should also record a reason, and the blocked-IP table should render an Auto or
 Manual source pill for each block. Cloudflare API error `10000` means the configured API credential
 was rejected; keep the user message pointed at `CLOUDFLARE_API_TOKEN`, the
-`Account Firewall Access Rules Write` permission, and the distinction from
+`Account Filter Lists Edit` and `Zone WAF Read` permissions, and the distinction from
 `CLOUDFLARED_TUNNEL_TOKEN` and Global API Keys. Keep the Diagnostics successful-login table,
 failed-login table, Cloudflare blocked-IP table, recent OwnTracks entries, and OwnTracks
 state-change log paginated at 10 visible rows per page so the cards stay compact.

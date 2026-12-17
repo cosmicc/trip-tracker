@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+from sqlalchemy.exc import ArgumentError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from trip_tracker import __version__ as APP_VERSION
@@ -1356,11 +1356,12 @@ def _failed_authentication(
         next_url=safe_next,
         settings=settings,
     )
-    # Only an actual browser sign-in failure may create a zone-wide IP block.
+    # Release the throttle lock and persist the audit before contacting Cloudflare.
+    failed_count = state.failed_count
+    db.commit()
     # A mistaken security confirmation or a locked-out retry must stay local.
     if reason in {"invalid_credentials", "invalid_passkey"}:
-        _maybe_auto_block_failed_login_ip(db, request, state.failed_count, settings)
-    db.commit()
+        _maybe_auto_block_failed_login_ip(db, request, failed_count, settings)
 
 
 def _confirm_credential_change(
@@ -1419,7 +1420,7 @@ def _create_app_cloudflare_block(
     failure_count: int | None = None,
     settings=None,
 ) -> CloudflareIPBlock:
-    """Create a Cloudflare block and persist the app-managed rule ID."""
+    """Save the confirmed list item ID and keep the reason local."""
 
     active_settings = settings or get_settings()
     normalized_ip = normalize_ip_address(ip_address)
@@ -1429,21 +1430,39 @@ def _create_app_cloudflare_block(
         raise CloudflareBlockError("IP address is on the Cloudflare block allowlist.")
 
     existing_block = _cloudflare_block_for_ip(db, normalized_ip)
+    if existing_block is not None and not existing_block.cloudflare_rule_id.startswith(
+        f"waf:{active_settings.cloudflare_ip_list_id.strip()}:"
+    ):
+        raise CloudflareBlockError("Review the legacy or mismatched block in Cloudflare.")
+
+    # Return the database connection to the pool while the Lists API processes the write.
+    db.commit()
+    item = create_cloudflare_ip_block(normalized_ip, settings=active_settings)
     if existing_block is not None:
+        # An operator may have removed the remote item since the last backup.
+        existing_block.cloudflare_rule_id = item.rule_id
+        db.commit()
         return existing_block
 
     note = f"Trip Tracker {source} block: {reason}"
-    access_rule = create_cloudflare_ip_block(normalized_ip, note=note, settings=active_settings)
     block = CloudflareIPBlock(
         ip_address=normalized_ip,
-        cloudflare_rule_id=access_rule.rule_id,
+        cloudflare_rule_id=item.rule_id,
         source=source,
         reason=reason,
         failure_count=failure_count,
         notes=note,
     )
     db.add(block)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two requests can confirm the same remote item before either local insert commits.
+        db.rollback()
+        saved = _cloudflare_block_for_ip(db, normalized_ip)
+        if saved is not None and saved.cloudflare_rule_id == item.rule_id:
+            return saved
+        raise CloudflareBlockError("Could not reconcile the Cloudflare list entry.") from None
     db.refresh(block)
     logger.warning(
         "Created app-managed Cloudflare IP block ip=%s source=%s failure_count=%s",
@@ -1460,10 +1479,12 @@ def _remove_app_cloudflare_block(
     *,
     settings=None,
 ) -> None:
-    """Delete the Cloudflare rule and remove its app-managed local row."""
+    """Delete just the matching list item before removing the local row."""
 
     active_settings = settings or get_settings()
-    delete_cloudflare_ip_block(block.cloudflare_rule_id, settings=active_settings)
+    delete_cloudflare_ip_block(
+        block.cloudflare_rule_id, ip_address=block.ip_address, settings=active_settings
+    )
     logger.warning("Removed app-managed Cloudflare IP block ip=%s", block.ip_address)
     db.delete(block)
     db.commit()
@@ -2677,7 +2698,7 @@ def block_login_ip_form(
         redirect_anchor,
         {
             "cloudflare_block_test": "pass",
-            "cloudflare_block_message": "Cloudflare IP block is active.",
+            "cloudflare_block_message": "Cloudflare browser block list entry confirmed.",
             "cloudflare_block_value": block.ip_address,
         },
     )
