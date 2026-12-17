@@ -149,12 +149,13 @@ backward-compatibility handling.
   Python passkey/web tests. CI runs these script checks with Node.js 20.
 
 **[cloudflare_blocks.py](trip_tracker/services/cloudflare_blocks.py)** — Cloudflare IP blocking
-- Creates and deletes app-managed Cloudflare zone IP Access Rules for failed-login and manually
-  entered IP addresses
-- Uses `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ZONE_ID`, and the app-managed block table to avoid
-  touching unrelated Cloudflare rules. `CLOUDFLARE_API_TOKEN` must be a Cloudflare API token with
-  `Account Firewall Access Rules Write` access for the configured zone, not
-  `CLOUDFLARED_TUNNEL_TOKEN` or a Global API Key.
+- Manage exact IP entries in the dedicated `trip_tracker_web_blocks` list only. The fixed
+  WAF rule must match the public browser hostname and exclude all four OwnTracks paths.
+  See [Cloudflare browser blocks](INSTALL.md#cloudflare-browser-blocks). No zone-wide fallback.
+- Use `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_IP_LIST_ID` and a dedicated `CLOUDFLARE_API_TOKEN`
+  with Account Filter Lists Edit and Zone WAF Read. Compare the fixed rule in
+  `CLOUDFLARE_ZONE_ID` against `CLOUDFLARE_WEB_HOSTNAME` and the approved exclusions before adding IPs.
+  Preserve legacy rule IDs and never edit unrelated entries.
 - Enforces `CLOUDFLARE_IP_BLOCK_ALLOWLIST` so trusted IPs/CIDRs are not blocked by the app, and
   records the block reason and manual/automatic source shown on Diagnostics
 
@@ -289,7 +290,8 @@ dates. Manual trips are not restricted by those indexes.
   `AUTOMATIC_BACKUPS_ENABLED`, `AUTOMATIC_BACKUP_DIR`, `AUTOMATIC_BACKUP_RETRY_SECONDS`,
   `MAX_BACKUP_RESTORE_BYTES`, `GAS_SNAPSHOT_ENABLED`, `GAS_SNAPSHOT_INTERVAL_SECONDS`,
   `GAS_SNAPSHOT_RUN_ON_STARTUP`, `CLOUDFLARE_IP_BLOCKING_ENABLED`, `CLOUDFLARE_API_TOKEN`,
-  `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_IP_BLOCK_ALLOWLIST`,
+  `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_WEB_HOSTNAME`,
+  `CLOUDFLARE_IP_LIST_ID`, `CLOUDFLARE_IP_BLOCK_ALLOWLIST`,
   `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`, `PUSHOVER_ENABLED`, `PUSHOVER_TOKEN`,
   `PUSHOVER_USER`, `PUSHOVER_APP_KEY`, `PUSHOVER_USER_KEY`, `PUSHOVER_DEVICE`,
   `PUSHOVER_PRIORITY`, `APP_HEALTH_MONITOR_INTERVAL_SECONDS`,
@@ -474,10 +476,10 @@ dates. Manual trips are not restricted by those indexes.
    `/diagnostics` in separate compact tables. Password values are never stored.
 5. Diagnostics can hide individual failed-login rows from the UI while preserving the database
    audit row and JSON Lines export. When Cloudflare IP blocking is enabled and configured, Diagnostics can block/unblock
-   failed-login IPs and manually entered valid IPs through app-managed Cloudflare zone IP Access
-   Rules. Manual blocks require a reason, automatic blocks record the failed-login threshold
+   failed-login IPs and manually entered valid IPs through the browser-only Cloudflare
+   IP list. Manual blocks require a reason, automatic blocks record the failed-login threshold
    reason, and the app-managed blocked-IP list shows each reason with an Auto or Manual pill plus a
-   remove button that deletes the Cloudflare rule and local row. Only a verified visitor failing sign-in can trigger automatic blocking
+   remove button that deletes the Cloudflare list item and local row. Only a verified visitor failing sign-in can trigger automatic blocking
    at the configured threshold. Successful login resets that IP's count. Diagnostics paginates successful-login rows, failed-login rows, and
    app-managed Cloudflare blocks in compact 10-row pages; successful-login rows show a Password or
    Passkey method pill instead of an account column. On mobile, pagination keeps First, Previous,

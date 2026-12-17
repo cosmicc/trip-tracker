@@ -56,7 +56,10 @@ class Settings(BaseSettings):
     passkey_origin: str = ""
     cloudflare_ip_blocking_enabled: bool = False
     cloudflare_api_token: str = ""
+    cloudflare_account_id: str = ""
     cloudflare_zone_id: str = ""
+    cloudflare_web_hostname: str = ""
+    cloudflare_ip_list_id: str = ""
     cloudflare_ip_block_allowlist: str = ""
     cloudflare_auto_block_failed_login_attempts: int = Field(default=5, ge=1)
 

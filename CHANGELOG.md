@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.5 - 12.17.2026
+
+### Added
+- Added dedicated Cloudflare IP list support and a [browser-only WAF setup guide](INSTALL.md#cloudflare-browser-blocks).
+  Configure the account ID, zone ID, list ID and web hostname. Replace the previous token
+  with Account Filter Lists Edit and Zone WAF Read before enabling blocks.
+- Verify the live rule and OwnTracks exclusions before adding an address.
+
+### Changed
+- Manual and automatic blocks now update individual list items. Diagnostics keeps reasons local.
+  Deploy both 1.5.5 images and refresh the stack environment mappings. No database migration
+  is needed from 1.5.4. Review old zone-wide rules separately.
+
+### Fixed
+- The new rule excludes all four OwnTracks paths and other hostnames, even when a phone
+  shares a blocked browser IP. Missing settings never trigger a zone-wide fallback.
+
 ## 1.5.4 - 12.17.2026
 
 ### Added
