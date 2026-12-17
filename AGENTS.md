@@ -556,10 +556,14 @@ See [INSTALL.md](INSTALL.md) for complete Docker and Portainer setup guide.
   bundled PostgreSQL should run in Swarm. Swarm stack files must avoid Compose-only `build`,
   `profiles`, conditional `depends_on`, and loopback-only port binding assumptions. Use prebuilt
   `APP_IMAGE` and `NGINX_IMAGE` tags, and configure Cloudflare Tunnel to target `http://ttnginx`
-  over the stack overlay network.
-- Keep the Compose and Swarm service keys uniquely named `ttapp` and `ttnginx`. The nginx upstream
-  must resolve `ttapp:8000`, and all Swarm services, including optional bundled PostgreSQL, must
-  share the `trip-tracker-internal` overlay network. Do not rename the existing deployment variables
+  over the dedicated external `trip-tracker-tunnel` overlay. Keep it non-attachable, with a fixed
+  subnet trusted only for browser visitor attribution. Only cloudflared and nginx may join.
+- Keep the Compose and Swarm service keys uniquely named `ttapp` and `ttnginx`. The backend
+  `trip-tracker-internal` overlay carries only nginx, app and optional PostgreSQL traffic.
+  Resolve `ttapp:8000` dynamically using Docker DNS and nginx 1.27.3 or newer. Run
+  `python3 tests/docker/check_startup.py APP_IMAGE NGINX_IMAGE` with built image tags to verify
+  delayed startup and encrypted uploads in disposable networks. See [Swarm setup](INSTALL.md#swarm-tunnel-network).
+  Do not rename the existing deployment variables
   `APP_IMAGE`, `NGINX_IMAGE`, `APP_UID`, `APP_GID`, `HOST_DATA_DIR`, or `HOST_BACKUP_DIR` with
   these service keys.
 - Keep the Swarm `cloudflared` service at two replicas with `max_replicas_per_node: 1`, a

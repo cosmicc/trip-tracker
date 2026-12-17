@@ -207,7 +207,7 @@ still receive machine-readable responses from the app.
 
 1. Keep a private backup and verify access to the deployment settings and current web password.
    Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
-   [1.5.5 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   [1.5.6 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
    and restrict direct access to both services to trusted workloads.
 2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
    existing installation, generate a replacement in a password manager without regenerating
@@ -264,16 +264,19 @@ requests to a verified IP, `WEB_ALLOWED_CIDRS` is inactive and automatic Cloudfl
 is disabled. Repeated failures trigger per-browser backoff. A new browser or cleared cookies
 can reset that protection. An overall nginx request limit still applies.
 
-**To enable verified visitor IPs**, identify every immediate connector address nginx actually
-sees. Compare the peer in nginx access logs for your own browser request with the isolated
-Docker network configuration. Compose may show the host bridge gateway. Swarm uses two
-connectors whose addresses can change on redeployment. Only trust an address if every sender
-behind it is a trusted connector that overwrites `CF-Connecting-IP`. Keep the setting blank
-if other workloads can appear under that address. Avoid shared subnets and public edge lists.
+**Swarm:** use the fixed subnet of the [dedicated tunnel overlay](#swarm-tunnel-network).
+Per-task IP addresses and the peers nginx sees through the service VIP can change independently.
+Never trust the backend network, a shared overlay or Cloudflare's public edge ranges.
+
+**Standalone Compose:** compare nginx access logs for your browser request with the isolated
+Docker network configuration. Compose may show the host bridge gateway. Only trust an address
+if every sender behind it is a trusted connector that overwrites `CF-Connecting-IP`.
+Keep the setting blank if other workloads can appear under that address.
 
 Set `WEB_TRUSTED_PROXY_CIDRS` identically for `ttnginx` and `ttapp` using specific IPs or
 narrow CIDRs. Optionally set `WEB_ALLOWED_CIDRS` on nginx to the **visitor** IPs or networks
-allowed to reach the browser interface. These documentation addresses must be replaced.
+allowed to reach the browser interface. This standalone example uses documentation addresses.
+Replace them before use.
 
 ```env
 WEB_TRUSTED_PROXY_CIDRS=192.0.2.10/32,192.0.2.11/32
@@ -449,6 +452,52 @@ stack.
 Use `docker-stack.yml` only for Docker Swarm. Keep `docker-compose.yml` for normal Compose or
 Portainer standalone stacks.
 
+### Swarm tunnel network
+
+Starting with 1.5.6, create a dedicated external overlay once on a Swarm manager. The stack
+references it by name, so it survives stack removal and recreation. Skip creation if it already
+exists with the correct settings. Check Docker networks and LAN/VPN routes first. Choose an
+unused private /24 for this deployment and keep it reserved. Replace the example subnet below.
+
+```bash
+export WEB_TRUSTED_PROXY_CIDRS=192.0.2.0/24
+docker network create --driver overlay --scope swarm --subnet "$WEB_TRUSTED_PROXY_CIDRS" trip-tracker-tunnel
+docker network inspect trip-tracker-tunnel --format '{{.Driver}} {{.Scope}} {{.Attachable}} {{json .IPAM.Config}}'
+```
+
+Verify `overlay swarm false` and the exact subnet you selected. Leave manual attachment disabled.
+Keep this network exclusive to the two tunnel connectors and nginx. Swarm administrators can
+attach other services, so check membership before trusting the subnet. Use a separate network
+name and subnet for each additional installation. Keep outbound connectivity for the connectors.
+
+| Service | trip-tracker-tunnel | trip-tracker-internal |
+|---|---|---|
+| cloudflared (two replicas) | Yes | No |
+| ttnginx | Yes | Yes |
+| ttapp and optional postgres | No | Yes |
+
+### Portainer upgrade and images
+
+1. Save a backup and the old stack settings. Update the **existing** stack using
+   [docker-stack.yml](docker-stack.yml). Preserve your volumes, database, secrets and tunnel.
+   If customized, merge the network memberships above and the top-level external network
+   definition. Keep both replicas and the origin `http://ttnginx`. No ports are published.
+2. Set `WEB_TRUSTED_PROXY_CIDRS` in Portainer to the exact dedicated subnet from the inspection
+   above. The stack passes it to both nginx and the app. Replace both old /32 entries.
+   Leave `WEB_ALLOWED_CIDRS` unchanged. A blank trusted setting disables automatic blocking.
+3. Set the two image tags below and update the stack in place. The network and service
+   changes must be deployed together. Allow for a short interruption during the switch.
+   Keep the OwnTracks URL, Basic Auth, encryption key and WAF exclusions unchanged.
+4. Verify all four tasks are running, the login page opens, Diagnostics shows your visitor
+   IP, and the next OwnTracks upload arrives. No database migration is required from 1.5.5.
+
+nginx uses Docker DNS to resolve `ttapp:8000` at runtime. During app startup, a missing
+upstream returns retryable JSON (503 with `Retry-After: 30`) on the four OwnTracks POST paths.
+nginx recovers without a restart. If a browser returns 403, check the configured subnet against
+the actual tunnel network and the peers nginx sees. Do not broaden trust to the backend.
+For rollback to 1.5.5, restore the prior stack and both image tags together. Recheck the old
+peer addresses before using them. Keep the external overlay for the next upgrade.
+
 Swarm does not build images during `docker stack deploy`, does not support Compose profiles, and
 does not preserve the normal Compose loopback-only nginx port binding. The Swarm stack therefore
 uses image tags and overlay networking. The `Build and publish Swarm images` GitHub workflow
@@ -457,13 +506,13 @@ commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both im
 in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
 ```
 
-When upgrading from 1.5.3 or 1.5.4, refresh [docker-stack.yml](docker-stack.yml) from the 1.5.5 release.
+When upgrading from 1.5.3 or 1.5.4, also follow the [browser upgrade](#browser-login-and-upgrade) and [WAF setup](#cloudflare-browser-blocks).
 Keep the existing stack name, PostgreSQL configuration, mounts, OwnTracks settings and tunnel.
-If your stack is customized, merge these entries into the existing service environment mappings.
+For customized stacks, merge these environment mappings in addition to the network changes.
 Portainer variables only reach a container when the stack file passes them through.
 
 ```yaml
@@ -499,8 +548,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -508,8 +557,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.5
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.5
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```

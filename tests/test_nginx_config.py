@@ -52,7 +52,10 @@ def test_public_nginx_only_proxies_owntracks_api_endpoints() -> None:
     assert "location ^~ /docs {\n        return 404;\n    }" in config
     assert "location ^~ /redoc {\n        return 404;\n    }" in config
     assert "upstream trip_tracker_ttapp" in config
-    assert "server ttapp:8000;" in config
+    assert "resolver 127.0.0.11 valid=5s ipv6=off;" in config
+    assert "zone trip_tracker_ttapp 64k;" in config
+    assert "server ttapp:8000 resolve;" in config
+    assert "server ttapp:8000;" not in config
     assert "server app:8000;" not in config
 
 
@@ -96,7 +99,14 @@ def test_nginx_intercepts_proxied_browser_errors_only() -> None:
         "= /api/pub",
         "= /api/pub/",
     ):
-        assert "proxy_intercept_errors on;" not in _location_block(config, location)
+        block = _location_block(config, location)
+        assert "proxy_intercept_errors off;" in block
+        assert "error_page 502 504 = @owntracks_unavailable;" in block
+
+    retry = _location_block(config, "@owntracks_unavailable")
+    assert "return 503 " in retry
+    assert "add_header Retry-After 30 always;" in retry
+    assert "add_header Cache-Control no-store always;" in retry
 
 
 def test_nginx_keeps_web_routes_available_behind_web_access_rules() -> None:
