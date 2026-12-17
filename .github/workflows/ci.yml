@@ -47,3 +47,15 @@ jobs:
         run: node tests/passkey-login.test.cjs
       - name: Test
         run: pytest
+
+  proxy-startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated test images
+        run: |
+          docker build -t trip-tracker-app:ci .
+          docker build -t trip-tracker-nginx:ci -f deploy/nginx/Dockerfile .
+      - name: Verify delayed Docker DNS and encrypted OwnTracks uploads
+        run: python3 tests/docker/check_startup.py trip-tracker-app:ci trip-tracker-nginx:ci

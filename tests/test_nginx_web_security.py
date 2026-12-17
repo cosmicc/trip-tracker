@@ -103,7 +103,7 @@ def _proxy(tmp_path: Path, trusted: str = TRUSTED, allowed: str = ALLOWED) -> It
         config = (
             path.read_text()
             .replace("listen 80;", f"listen 127.0.0.1:{port};")
-            .replace("server ttapp:8000;", "server unix:upstream.sock;")
+            .replace("server ttapp:8000 resolve;", "server unix:upstream.sock;")
             .replace("/etc/nginx/includes/", str(tmp_path) + "/")
             .replace("/usr/share/nginx/html", str(tmp_path))
         )

@@ -233,7 +233,15 @@ def test_swarm_stack_avoids_compose_only_features() -> None:
     assert "restart_policy:" in stack_text
     assert "trip-tracker-internal" in app_block
     assert "trip-tracker-internal" in nginx_block
-    assert "trip-tracker-internal" in cloudflared_block
+    assert "trip-tracker-internal" not in cloudflared_block
+    assert "trip-tracker-tunnel" in cloudflared_block
+    assert "trip-tracker-tunnel" in nginx_block
+    assert "trip-tracker-tunnel" not in app_block
+    assert "trip-tracker-tunnel" not in STACK_LOCAL_POSTGRES_FILE.read_text()
+    assert "trip-tracker-tunnel" not in COMPOSE_FILE.read_text()
+    assert "\n  trip-tracker-tunnel:\n    external: true" in stack_text
+    assert "attachable: true" not in stack_text
+    assert "ports:" not in app_block and "ports:" not in cloudflared_block
 
 
 def test_swarm_stack_has_optional_local_postgres_overlay() -> None:

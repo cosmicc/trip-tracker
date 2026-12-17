@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.5.6 - 12.17.2026
+
+### Added
+- Added an external Swarm overlay for nginx and both tunnel connectors. Its fixed subnet
+  keeps browser visitor attribution stable across service address changes.
+- Added Docker integration coverage for delayed startup and all four encrypted OwnTracks
+  upload aliases, including retry and duplicate handling with PostgreSQL.
+
+### Changed
+- Deploy the matching 1.5.6 images with the [updated Swarm network configuration](INSTALL.md#swarm-tunnel-network).
+  Create the dedicated overlay once and set `WEB_TRUSTED_PROXY_CIDRS` to its fixed subnet.
+  Standalone Compose networking and device settings are unchanged.
+- Updated the proxy image to nginx 1.30 Alpine with runtime Docker DNS resolution.
+
+### Fixed
+- nginx can start before the app registers in DNS and recover without a restart. During
+  upstream startup failures OwnTracks receives a retryable 503 with no false acknowledgement.
+
 ## 1.5.5 - 12.17.2026
 
 ### Added

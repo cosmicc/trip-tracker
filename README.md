@@ -5,7 +5,7 @@ stores them in PostgreSQL, lets you review and edit generated waypoint work trip
 monthly mileage and expense PDF logs.
 
 Upgrading an existing deployment from 1.4.4 or earlier requires coordinated database, storage,
-service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.5.
+service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.6.
 
 ## Current Scope
 
@@ -140,16 +140,18 @@ as database unavailable so the outage page can still start while the setting is 
 entrypoint is waiting before limp mode starts.
 
 Docker Swarm deployments use [docker-stack.yml](docker-stack.yml) instead of `docker-compose.yml`.
-Swarm cannot build images, use Compose profiles, or keep the normal Compose loopback-only port
-binding. The `Build and publish Swarm images` GitHub workflow publishes versioned, `latest`, and
+Before deploying 1.5.6, [prepare the dedicated tunnel overlay](INSTALL.md#swarm-tunnel-network)
+once and update the stack file. Its fixed subnet keeps browser IP verification working when
+connectors change addresses. The `Build and publish Swarm images` GitHub workflow publishes versioned, `latest`, and
 commit-SHA app and nginx images to GHCR. Set `APP_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-app:1.5.5` and `NGINX_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-nginx:1.5.5` through Portainer or the shell, and deploy the base
+`ghcr.io/cosmicc/trip-tracker-app:1.5.6` and `NGINX_IMAGE` to
+`ghcr.io/cosmicc/trip-tracker-nginx:1.5.6` through Portainer or the shell, and deploy the base
 stack for remote PostgreSQL. Add
 [docker-stack.local-postgres.yml](docker-stack.local-postgres.yml) only when the bundled
 PostgreSQL service should be part of the Swarm stack. In Swarm, configure the Cloudflare Tunnel
-origin service as `http://ttnginx` so cloudflared reaches the uniquely named `ttnginx` service over
-the stack's `trip-tracker-internal` overlay network. The Swarm `ttapp` task defaults to `APP_UID=1000`
+origin service as `http://ttnginx`. Only nginx joins both the external `trip-tracker-tunnel`
+overlay and the backend `trip-tracker-internal` overlay. nginx starts even when the app is
+still registering in Docker DNS. The Swarm `ttapp` task defaults to `APP_UID=1000`
 and `APP_GID=100`; make the shared `HOST_DATA_DIR` and `HOST_BACKUP_DIR` writable by that identity
 on every eligible node.
 Existing 1.4.4 Portainer deployments must update the Cloudflare Tunnel origin from `http://mlnginx`
@@ -189,7 +191,7 @@ internal container health checks.
 ## Browser sign-in
 
 **Upgrading from 1.5.3?** Read the [login upgrade steps](INSTALL.md#browser-login-and-upgrade)
-before deploying. Deploy both 1.5.5 images together.
+before deploying. Deploy both 1.5.6 images together.
 If you use IP blocking, [switch to the browser-only WAF rule](INSTALL.md#cloudflare-browser-blocks)
 and replace the old token before redeploying.
 All browsers must sign in again. OwnTracks keeps its existing URL, credentials and encryption key.

@@ -108,6 +108,7 @@ services:
     image: "${NGINX_IMAGE:-trip-tracker-nginx:latest}"
     networks:
       - trip-tracker-internal
+      - trip-tracker-tunnel
     environment:
       WEB_ALLOWED_CIDRS: "${WEB_ALLOWED_CIDRS:-}"
       WEB_TRUSTED_PROXY_CIDRS: "${WEB_TRUSTED_PROXY_CIDRS:-}"
@@ -123,7 +124,7 @@ services:
   cloudflared:
     image: cloudflare/cloudflared:latest
     networks:
-      - trip-tracker-internal
+      - trip-tracker-tunnel
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: "${CLOUDFLARED_TUNNEL_TOKEN:?CLOUDFLARED_TUNNEL_TOKEN must be set}"
@@ -146,3 +147,6 @@ services:
 networks:
   trip-tracker-internal:
     driver: overlay
+  # Pre-create once with a fixed subnet. Only nginx and these two connectors may join.
+  trip-tracker-tunnel:
+    external: true

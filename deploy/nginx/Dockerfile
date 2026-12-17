@@ -1,4 +1,5 @@
-FROM nginx:1.27-alpine
+# Open source nginx supports dynamic upstream DNS starting at 1.27.3.
+FROM nginx:1.30-alpine
 
 COPY deploy/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY deploy/nginx/web-proxy.conf deploy/nginx/web-auth.conf /etc/nginx/includes/

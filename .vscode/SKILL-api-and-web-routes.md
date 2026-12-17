@@ -125,7 +125,9 @@ When public route behavior changes, keep the configured 4xx/5xx pages visually m
 unbranded, and written for end users. Browser/static proxy locations should intercept upstream app
 errors so missing public page URLs render those custom pages. Do not enable interception on the
 OwnTracks API proxy locations unless API clients are intentionally allowed to receive HTML instead
-of app JSON errors.
+of app JSON errors. Resolve the fixed app upstream using Docker DNS at runtime. Handle nginx
+upstream failures during startup with retryable JSON on all four ingestion aliases. Preserve
+application response bodies and headers. Run the isolated Docker startup check from AGENTS.md.
 
 Database-outage web handling is different from normal HTTP errors. The app-level limp-mode
 middleware renders `web/templates/limp_mode.html` for browser paths when PostgreSQL is unreachable
@@ -445,7 +447,8 @@ recovery and rollback. Ship matching app and nginx images. Keep the following in
   Secure, HttpOnly, SameSite=Lax cookies. Use fresh CSP nonces for inline script and style
   blocks on login and Diagnostics. Keep sensitive HTML uncached and unframeable.
 - Keep `ttapp` private. Only nginx may supply `X-Trip-Tracker-Client-IP`. Check its immediate
-  peer against `WEB_TRUSTED_PROXY_CIDRS` before using a single valid `CF-Connecting-IP` for
+  peer against `WEB_TRUSTED_PROXY_CIDRS` (the dedicated tunnel subnet in Swarm). Only trust
+  a single valid `CF-Connecting-IP` for
   visitor filtering, throttling, audit and automatic blocking. With trust unset, show
   `unverified`, skip IP filtering and automatic blocks, and keep browser backoff. Retain
   `CLOUDFLARE_IP_BLOCK_ALLOWLIST` for all app-managed block creation.
