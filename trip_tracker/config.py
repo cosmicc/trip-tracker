@@ -3,7 +3,13 @@ from functools import lru_cache
 from typing import Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import (
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LogLevel = Literal["debug", "info", "warning"]
@@ -20,7 +26,9 @@ def _secret_key_is_unsafe(value: str) -> bool:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
+    )
 
     app_name: str = "Trip Tracker"
     app_env: str = "local"
@@ -38,6 +46,9 @@ class Settings(BaseSettings):
     web_login_username: str = ""
     web_login_password: str = ""
     web_session_cookie_secure: bool = False
+    web_trusted_proxy_cidrs: str = ""
+    web_session_idle_seconds: int = Field(default=86400, ge=60, le=2592000)
+    web_session_max_seconds: int = Field(default=1209600, ge=900, le=2592000)
     web_login_max_attempts: int = Field(default=5, ge=1)
     web_login_lockout_seconds: int = Field(default=300, ge=1)
     passkey_rp_name: str = "Trip Tracker"
@@ -167,6 +178,15 @@ class Settings(BaseSettings):
             raise ValueError("OWNTRACKS_ENCRYPTION_KEY must be 32 UTF-8 bytes or fewer")
         return value
 
+    @field_validator("web_session_idle_seconds", "web_session_max_seconds", mode="wrap")
+    @classmethod
+    def validate_session_lifetime(cls, value: object, handler: ValidatorFunctionWrapHandler) -> int:
+        """Use zero to close browser access on an invalid lifetime without stopping ingestion."""
+        try:
+            return handler(value)
+        except ValidationError:
+            return 0
+
     @model_validator(mode="after")
     def validate_web_security_settings(self) -> Self:
         """Fail closed for unsafe web authentication settings."""
@@ -190,6 +210,9 @@ class Settings(BaseSettings):
                 "OWNTRACKS_ENCRYPTION_KEY is set"
             )
         if app_env in PRODUCTION_ENVIRONMENTS:
+            # An older stack can still set false. Upgrade the browser cookie without
+            # interrupting independent device ingestion on the same ASGI server.
+            self.web_session_cookie_secure = True
             if not web_login_configured:
                 raise ValueError(
                     "WEB_LOGIN_USERNAME and WEB_LOGIN_PASSWORD must be set when APP_ENV=production"
@@ -202,10 +225,28 @@ class Settings(BaseSettings):
                 raise ValueError("OWNTRACKS_ENCRYPTION_KEY must be set when APP_ENV=production")
             if not owntracks_basic_configured:
                 raise ValueError(
-                    "OWNTRACKS_USERNAME and OWNTRACKS_PASSWORD must be set when "
-                    "APP_ENV=production"
+                    "OWNTRACKS_USERNAME and OWNTRACKS_PASSWORD must be set when APP_ENV=production"
                 )
         return self
+
+    @property
+    def web_security_error(self) -> str | None:
+        """Refuse unsafe browser credentials without taking the OwnTracks API offline."""
+        if not self.web_session_idle_seconds or not self.web_session_max_seconds:
+            return "Invalid WEB_SESSION_IDLE_SECONDS or WEB_SESSION_MAX_SECONDS."
+        if len(self.web_login_username) > 256 or len(self.web_login_password) > 1024:
+            return "Web credentials exceed the supported input limits."
+        if self.app_env.strip().casefold() in PRODUCTION_ENVIRONMENTS:
+            key = self.secret_key.strip()
+            if len(key) < 32 or len(set(key)) < 8 or key == self.web_login_password:
+                return "SECRET_KEY must be a unique, random secret of at least 32 characters."
+            if self.web_login_password.strip().casefold() in {
+                "change-web-login-password",
+                "change-me",
+                "<generated-web-password>",
+            }:
+                return "Replace the example WEB_LOGIN_PASSWORD before enabling web login."
+        return None
 
     @model_validator(mode="after")
     def validate_app_health_thresholds(self) -> Self:

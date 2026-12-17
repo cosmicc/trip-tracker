@@ -9,7 +9,7 @@
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>Sign In</title>
-    <style>
+    <style nonce="{{ request.state.csp_nonce }}">
       {% include "styles.css" %}
     </style>
   </head>
@@ -23,11 +23,11 @@
           {% endif %}
           <label>
             Username
-            <input type="text" name="username" autocomplete="username" required autofocus>
+            <input type="text" name="username" maxlength="256" autocomplete="username" required autofocus>
           </label>
           <label>
             Password
-            <input type="password" name="password" autocomplete="current-password" required>
+            <input type="password" name="password" maxlength="1024" autocomplete="current-password" required>
           </label>
           <label class="checkbox-label public-device-option">
             <input
@@ -63,7 +63,7 @@
       </section>
     </main>
     {% if passkey_login_available %}
-    <script>
+    <script nonce="{{ request.state.csp_nonce }}">
       (() => {
         const button = document.getElementById("passkey-login-button");
         const errorMessage = document.getElementById("passkey-login-error");
@@ -89,6 +89,23 @@
         const showError = (message) => {
           errorMessage.textContent = message;
           errorMessage.hidden = false;
+        };
+
+        // Check the browser's own interpretation of the server-approved path.
+        // Only a canonical, local page URL may replace the login page.
+        const localDestination = (value) => {
+          try {
+            const destination = new URL(value, window.location.origin);
+            const pages = ["/", "/trips", "/waypoints", "/sites", "/diagnostics"];
+            if (destination.origin === window.location.origin &&
+                pages.includes(destination.pathname) &&
+                value === destination.pathname + destination.search) {
+              return value;
+            }
+          } catch {
+            // Invalid destinations use the same dashboard fallback as the server.
+          }
+          return "/";
         };
 
         const base64UrlToBuffer = (value) => {
@@ -175,9 +192,9 @@
                 public_device: publicDeviceCheckbox.checked,
               }),
             });
-            const result = await verifyResponse.json().catch(() => ({}));
-            if (!verifyResponse.ok) {
-              throw new Error(result.error || "Device sign-in failed.");
+            const result = await verifyResponse.json().catch(() => null);
+            if (!verifyResponse.ok || typeof result?.redirect_url !== "string") {
+              throw new Error(result?.error || "Device sign-in failed.");
             }
             if (attempt.signal.aborted || publicDeviceCheckbox.checked || passwordSubmitted) return;
             try {
@@ -185,7 +202,7 @@
             } catch {
               // Storage restrictions must never prevent successful authentication.
             }
-            window.location.assign(result.redirect_url || "/");
+            window.location.assign(localDestination(result.redirect_url));
           } catch (error) {
             // An automatic cancellation/failure leaves the password form undisturbed.
             if (!automatic && !attempt.signal.aborted) {

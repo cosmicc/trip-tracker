@@ -17,9 +17,8 @@ from sqlalchemy.orm import Session
 
 from trip_tracker.config import Settings, get_settings
 from trip_tracker.database import SessionLocal, is_database_unavailable_error
-from trip_tracker.models import CloudflareIPBlock
+from trip_tracker.models import CloudflareIPBlock, WebLoginThrottle
 from trip_tracker.services.runtime_status import RuntimeStatus, build_runtime_status
-from trip_tracker.web.auth import FAILED_LOGIN_ATTEMPTS
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +147,17 @@ def measure_database_latency_ms(db: Session) -> float | None:
         return None
 
 
-def active_login_lockout_count() -> int:
+def active_login_lockout_count(db: Session) -> int:
     """Return the number of currently locked-out web-login client keys."""
 
-    now = time.monotonic()
-    return sum(1 for state in FAILED_LOGIN_ATTEMPTS.values() if state.locked_until > now)
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(WebLoginThrottle)
+            .where(WebLoginThrottle.locked_until > datetime.now(UTC))
+        )
+        or 0
+    )
 
 
 def _sqlite_database_path(database_url: str) -> Path | None:
@@ -355,16 +360,14 @@ def build_app_health_snapshot(
             )
         )
 
-    lockout_count = active_lockout_count if active_lockout_count is not None else (
-        active_login_lockout_count()
-    )
+    lockout_count = active_lockout_count or 0
     if lockout_count > 0:
         issues.append(
             AppHealthIssue(
                 key="security.login_lockout",
                 severity="warning",
                 title="Web-login lockout active",
-                detail=f"{lockout_count:,} client IPs are currently locked out.",
+                detail=f"{lockout_count:,} login clients are currently locked out.",
             )
         )
 
@@ -404,12 +407,14 @@ def collect_app_health_snapshot(
 
     active_settings = settings or get_settings()
     database_available = True
+    lockouts = 0
     database_latency_ms: float | None = None
     cloudflare_block_count: int | None = None
     extra_issues: list[AppHealthIssue] = []
     try:
         with session_factory() as db:
             database_latency_ms = measure_database_latency_ms(db)
+            lockouts = active_login_lockout_count(db)
             cloudflare_block_count = int(db.scalar(select(func.count(CloudflareIPBlock.id))) or 0)
     except Exception as exc:
         if is_database_unavailable_error(exc):
@@ -432,6 +437,7 @@ def collect_app_health_snapshot(
         database_latency_ms=database_latency_ms,
         disk_usages=collect_health_disk_usages(active_settings),
         cloudflare_block_count=cloudflare_block_count,
+        active_lockout_count=lockouts,
         extra_issues=extra_issues,
     )
 

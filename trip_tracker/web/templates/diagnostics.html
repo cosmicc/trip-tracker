@@ -1,5 +1,21 @@
 {% extends "layout.html" %}
 {% block content %}
+{% set login_enabled = web_login_enabled(settings) %}
+{% set trusted_session = login_enabled and not public_device_session and csrf_token %}
+{% set can_use_passkey = passkeys_enabled and passkeys %}
+
+{% macro session_duration(seconds) -%}
+  {%- if seconds % 86400 == 0 -%}
+    {{ seconds // 86400 }} day{{ "s" if seconds != 86400 }}
+  {%- elif seconds % 3600 == 0 -%}
+    {{ seconds // 3600 }} hour{{ "s" if seconds != 3600 }}
+  {%- elif seconds % 60 == 0 -%}
+    {{ seconds // 60 }} minute{{ "s" if seconds != 60 }}
+  {%- else -%}
+    {{ seconds }} seconds
+  {%- endif -%}
+{%- endmacro %}
+
 {% macro pagination_controls(pagination, page_param, anchor, label) -%}
 <div class="pagination-controls diagnostics-pagination" aria-label="{{ label }}">
   <div class="pagination-button-row">
@@ -200,7 +216,8 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         class="small-button danger"
         formaction="/diagnostics/odometer/emergency-rebuild"
         formmethod="post"
-        onclick="return confirm('Create a full backup and rebuild every trip odometer from this current reading? Stored trip distances will not change.');"
+        id="emergency-rebuild"
+        disabled
       >Emergency Rebuild</button>
     </form>
     {% if not inside_home %}
@@ -273,18 +290,33 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         id="passkey-register-button"
         type="button"
         class="small-button"
-        {% if not web_login_enabled(settings) %}disabled{% endif %}
+        {% if trusted_session and passkeys_enabled %}data-security-action="register" aria-haspopup="dialog"{% endif %}
+        disabled
       >Create</button>
     </div>
-    <p id="passkey-register-status" class="api-test-result" hidden></p>
-    {% if not web_login_enabled(settings) %}
+    <p id="passkey-register-status" class="api-test-result" role="status" hidden></p>
+    {% if not login_enabled %}
     <p class="panel-meta">Set WEB_LOGIN_USERNAME and WEB_LOGIN_PASSWORD before creating passkeys.</p>
+    {% elif public_device_session %}
+    <p class="panel-meta">Sign in on a private device to manage passkeys, sign out other devices, or restore backups.</p>
+    {% elif not passkeys_enabled %}
+    <p class="panel-meta">To enable passkeys, set PASSKEY_ORIGIN to the public HTTPS address. Leave PASSKEY_RP_ID blank or use the same hostname.</p>
     {% endif %}
     <dl class="diagnostic-list compact-list">
+      <dt>Sign-in</dt>
+      <dd>{% if not login_enabled %}Disabled{% elif can_use_passkey %}Password or verified passkey{% else %}Password only{% endif %}</dd>
+      {% if login_enabled %}
+      <dt>This session</dt>
+      <dd>{{ "Public" if public_device_session else "Private" }} device</dd>
+      <dt>Idle timeout</dt>
+      <dd>{{ session_duration(public_device_idle_timeout_seconds if public_device_session else settings.web_session_idle_seconds) }}</dd>
+      <dt>Maximum session</dt>
+      <dd>{{ session_duration(settings.web_session_max_seconds) }}</dd>
+      {% endif %}
       <dt>RP ID</dt>
-      <dd>{{ passkey_rp_id or "Auto from browser origin" }}</dd>
+      <dd>{{ passkey_rp_id or ("From configured origin" if passkey_origin else "From browser origin" if passkeys_enabled else "Disabled") }}</dd>
       <dt>Origin</dt>
-      <dd>{{ passkey_origin or "Auto from browser origin" }}</dd>
+      <dd>{{ passkey_origin or ("From browser origin" if passkeys_enabled else "Not configured") }}</dd>
     </dl>
     <table class="passkey-table">
       <thead>
@@ -307,14 +339,22 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
             {% endif %}
           </td>
           <td>
-            <form method="post" action="/diagnostics/passkeys/{{ passkey.id }}/delete">
+            {% if trusted_session %}
+            <form method="post" action="/diagnostics/passkeys/{{ passkey.id }}/delete"
+                  data-security-action="delete:{{ passkey.id }}" data-created="{{ passkey.created_at|local_datetime }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button
                 class="icon-button danger"
                 type="submit"
                 title="Remove passkey"
                 aria-label="Remove passkey"
+                aria-haspopup="dialog"
+                disabled
               >X</button>
             </form>
+            {% else %}
+            Unavailable
+            {% endif %}
           </td>
         </tr>
         {% else %}
@@ -322,6 +362,13 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         {% endfor %}
       </tbody>
     </table>
+    {% if trusted_session %}
+    <form method="post" action="/diagnostics/sessions/revoke-all" data-security-action="sessions">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="small-button secondary" aria-haspopup="dialog" disabled>Sign out of all devices</button>
+    </form>
+    <noscript><p class="panel-meta">Enable JavaScript to confirm security changes and restore backups.</p></noscript>
+    {% endif %}
   </div>
 
   <div class="panel">
@@ -335,13 +382,12 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
           <span>{{ disk.primary_path }}</span>
           <span>{{ disk.used_percent_display }} used</span>
         </div>
-        <div
+        <progress
           class="drive-space-track"
           aria-label="{{ disk.primary_path }} drive usage"
-          role="img"
-        >
-          <span class="drive-space-fill" style="width: {{ disk.used_percent_style }}"></span>
-        </div>
+          max="100"
+          value="{{ disk.used_percent_style|replace('%', '') }}"
+        >{{ disk.used_percent_display }}</progress>
       </div>
       {% endfor %}
     </div>
@@ -503,7 +549,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
               <dt>Host</dt>
               <dd>{{ entry.host or "-" }}</dd>
               <dt>Username length</dt>
-              <dd>{{ entry.username_length }}</dd>
+              <dd>{{ entry.username_length if "username_length" in entry.raw_payload else "-" }}</dd>
             </dl>
           </details>
         </td>
@@ -592,7 +638,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
           </div>
         </td>
         <td>{{ entry.username or "-" }}{% if entry.username_truncated %}...{% endif %}</td>
-        <td>{{ entry.password_length }}</td>
+        <td>{{ entry.password_length if "password_length" in entry.raw_payload else "-" }}</td>
         <td>{{ entry.user_agent or "-" }}</td>
         <td>
           <span class="pill bad">{{ entry.reason.replace("_", " ").title() }}</span>
@@ -622,7 +668,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
               <dt>Host</dt>
               <dd>{{ entry.host or "-" }}</dd>
               <dt>Username length</dt>
-              <dd>{{ entry.username_length }}</dd>
+              <dd>{{ entry.username_length if "username_length" in entry.raw_payload else "-" }}</dd>
               <dt>Lockout remaining</dt>
               <dd>{{ entry.lockout_remaining_seconds }} seconds</dd>
             </dl>
@@ -740,6 +786,13 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
     </div>
   </div>
   {% if backup_restore_enabled %}
+  <p class="panel-meta">
+    {% if trusted_session %}
+    Restoring a backup replaces all current app data. Type RESTORE, then confirm with your current password.
+    {% else %}
+    Sign in on a private device to restore a backup.
+    {% endif %}
+  </p>
   <div id="automatic-backups" class="backup-subsection">
     <div class="panel-toolbar">
       <div>
@@ -779,12 +832,14 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
             <a class="button-link secondary" href="{{ backup.download_url }}">Download</a>
           </td>
           <td>
+            {% if trusted_session %}
             <form
               method="post"
               action="/diagnostics/automatic-backups/restore"
               class="automatic-backup-restore-form"
-              onsubmit="return confirm('Restore this automatic backup and replace all current app data?');"
+              data-security-action="restore"
             >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <input type="hidden" name="filename" value="{{ backup.filename }}">
               <input
                 type="text"
@@ -796,8 +851,11 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
                 autocomplete="off"
                 required
               >
-              <button type="submit" class="small-button danger">Restore</button>
+              <button type="submit" class="small-button danger" aria-haspopup="dialog" disabled>Restore</button>
             </form>
+            {% else %}
+            Unavailable
+            {% endif %}
           </td>
         </tr>
         {% endfor %}
@@ -816,14 +874,16 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
       </div>
       <a class="button-link secondary" href="/diagnostics/backup">Download Full Backup</a>
     </div>
+    {% if trusted_session %}
     <h3>Upload Restore</h3>
     <form
       method="post"
       action="/diagnostics/restore"
       enctype="multipart/form-data"
       class="form-row"
-      onsubmit="return confirm('Restore this backup and replace all current app data?');"
+      data-security-action="restore"
     >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label>
         Backup File
         <input
@@ -844,8 +904,9 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
           required
         >
       </label>
-      <button type="submit" class="small-button danger">Restore</button>
+      <button type="submit" class="small-button danger" aria-haspopup="dialog" disabled>Restore</button>
     </form>
+    {% endif %}
   </div>
   {% else %}
   <p class="panel-meta">Set WEB_LOGIN_USERNAME and WEB_LOGIN_PASSWORD to enable backup and restore.</p>
@@ -865,19 +926,58 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
     <dd>{{ backup_upload_max_mb }} MB</dd>
   </dl>
 </section>
-<script>
+{% if trusted_session %}
+<dialog id="security-confirmation" aria-labelledby="security-title" aria-describedby="security-detail">
+  <form method="dialog">
+    <h2 id="security-title"></h2>
+    <p id="security-detail"></p>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>
+      Current password
+      <input type="password" name="current_password" autocomplete="current-password" required autofocus>
+    </label>
+    <p id="security-error" role="alert" hidden></p>
+    <div class="form-row">
+      <button type="submit" class="small-button">Confirm with password</button>
+      {% if can_use_passkey %}
+      <button type="button" id="security-passkey" class="small-button secondary" hidden>Confirm with passkey</button>
+      {% endif %}
+      <button type="button" id="security-cancel" class="small-button secondary">Cancel</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+<script{% if request is defined and request.state.csp_nonce %} nonce="{{ request.state.csp_nonce }}"{% endif %}>
   (() => {
-    const button = document.getElementById("passkey-register-button");
+    const rebuild = document.getElementById("emergency-rebuild");
+    rebuild.form.addEventListener("submit", (event) => {
+      if (event.submitter === rebuild && !confirm(
+        "Create a full backup and rebuild every trip odometer from this current reading? Stored trip distances will not change."
+      )) {
+        event.preventDefault();
+      }
+    });
+    rebuild.disabled = false;
+
+    const dialog = document.getElementById("security-confirmation");
+    if (!dialog) {
+      return;
+    }
     const status = document.getElementById("passkey-register-status");
-    if (!button || !status) {
+    if (typeof dialog.showModal !== "function" || !window.FormDataEvent) {
+      status.textContent = "Use a current browser to confirm security changes and restore backups.";
+      status.hidden = false;
       return;
     }
 
-    const showStatus = (message, failed = false) => {
-      status.textContent = message;
-      status.className = `api-test-result ${failed ? "fail" : "pass"}`;
-      status.hidden = false;
-    };
+    const confirmation = dialog.querySelector("form");
+    const password = confirmation.elements.current_password;
+    const submit = confirmation.querySelector('button[type="submit"]');
+    const passkey = document.getElementById("security-passkey");
+    const problem = document.getElementById("security-error");
+    const supported = Boolean(window.PublicKeyCredential && navigator.credentials);
+    let pending = null;
+    let controller = null;
 
     const base64UrlToBuffer = (value) => {
       const padding = "=".repeat((4 - (value.length % 4)) % 4);
@@ -900,11 +1000,14 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
       return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
     };
 
-    const prepareRegistrationOptions = (options) => {
+    const prepareOptions = (options) => {
       const publicKey = options.publicKey || options;
       publicKey.challenge = base64UrlToBuffer(publicKey.challenge);
-      publicKey.user.id = base64UrlToBuffer(publicKey.user.id);
-      publicKey.excludeCredentials = (publicKey.excludeCredentials || []).map((credential) => ({
+      if (publicKey.user) {
+        publicKey.user.id = base64UrlToBuffer(publicKey.user.id);
+      }
+      const list = publicKey.user ? "excludeCredentials" : "allowCredentials";
+      publicKey[list] = (publicKey[list] || []).map((credential) => ({
         ...credential,
         id: base64UrlToBuffer(credential.id),
       }));
@@ -912,69 +1015,191 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
     };
 
     const credentialToJson = (credential) => {
+      const response = credential.response;
       const json = {
         id: credential.id,
         rawId: bufferToBase64Url(credential.rawId),
         type: credential.type,
         response: {
-          attestationObject: bufferToBase64Url(credential.response.attestationObject),
-          clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+          clientDataJSON: bufferToBase64Url(response.clientDataJSON),
         },
         clientExtensionResults: credential.getClientExtensionResults(),
       };
       if (credential.authenticatorAttachment) {
         json.authenticatorAttachment = credential.authenticatorAttachment;
       }
-      if (typeof credential.response.getTransports === "function") {
-        json.response.transports = credential.response.getTransports();
+      if (response.attestationObject) {
+        json.response.attestationObject = bufferToBase64Url(response.attestationObject);
+        if (typeof response.getTransports === "function") {
+          json.response.transports = response.getTransports();
+        }
+      } else {
+        json.response.authenticatorData = bufferToBase64Url(response.authenticatorData);
+        json.response.signature = bufferToBase64Url(response.signature);
+        json.response.userHandle = response.userHandle ? bufferToBase64Url(response.userHandle) : null;
       }
       return json;
     };
 
-    const registerPasskey = async () => {
-      status.hidden = true;
-      button.disabled = true;
+    const postPasskey = async (url, fields, signal) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        redirect: "error",
+        body: JSON.stringify({ ...fields, csrf_token: confirmation.elements.csrf_token.value }),
+        signal,
+      });
+      if (!response.ok) {
+        throw new Error("Passkey request failed.");
+      }
+      return response.json();
+    };
+
+    const getAssertion = async (action, signal) => {
+      const options = await postPasskey("/diagnostics/passkeys/confirm/options", { action }, signal);
+      const credential = await navigator.credentials.get({ publicKey: prepareOptions(options), signal });
+      return credentialToJson(credential);
+    };
+
+    const registerPasskey = async (proof, signal) => {
+      const options = await postPasskey("/diagnostics/passkeys/register/options", proof, signal);
+      const credential = await navigator.credentials.create({ publicKey: prepareOptions(options), signal });
+      await postPasskey("/diagnostics/passkeys/register/verify", credentialToJson(credential), signal);
       try {
-        const optionsResponse = await fetch("/diagnostics/passkeys/register/options", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        const options = await optionsResponse.json();
-        if (!optionsResponse.ok) {
-          throw new Error(options.error || "Passkey creation failed.");
+        localStorage.setItem("trip_tracker.passkey_browser", "true");
+      } catch {
+        // Only the non-secret sign-in preference uses browser storage.
+      }
+      window.location.hash = "passkeys";
+      window.location.reload();
+    };
+
+    const submitForm = (form, proof) => {
+      // Append the proof only to the outgoing native POST. This also preserves
+      // multipart uploads without copying a backup into JavaScript memory.
+      form.addEventListener("formdata", ({ formData }) => {
+        if (proof.assertion) {
+          formData.set("assertion", JSON.stringify(proof.assertion));
+        } else {
+          formData.set("current_password", proof.current_password);
         }
-        const credential = await navigator.credentials.create({
-          publicKey: prepareRegistrationOptions(options),
-        });
-        const verifyResponse = await fetch("/diagnostics/passkeys/register/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(credentialToJson(credential)),
-        });
-        const result = await verifyResponse.json().catch(() => ({}));
-        if (!verifyResponse.ok) {
-          throw new Error(result.error || "Passkey creation failed.");
-        }
-        try {
-          localStorage.setItem("trip_tracker.passkey_browser", "true");
-        } catch {
-          // Registration succeeds even when browser site storage is unavailable.
-        }
-        window.location.assign("/diagnostics#passkeys");
-      } catch (error) {
-        showStatus(error.message || "Passkey creation failed.", true);
-      } finally {
-        button.disabled = false;
+      }, { once: true });
+      form.submit();
+    };
+
+    const setBusy = (busy) => {
+      password.disabled = submit.disabled = busy;
+      if (passkey) {
+        passkey.disabled = busy;
       }
     };
 
-    if (!window.PublicKeyCredential || !navigator.credentials) {
-      button.disabled = true;
-      showStatus("Passkeys are unavailable in this browser.", true);
-      return;
+    const confirmAction = async (usePasskey) => {
+      if (!pending || controller) {
+        return;
+      }
+      const { action, form } = pending;
+      controller = new AbortController();
+      const { signal } = controller;
+      problem.hidden = true;
+      setBusy(true);
+      const proof = usePasskey ? {} : { current_password: password.value };
+      password.value = "";
+      try {
+        if (usePasskey) {
+          proof.assertion = await getAssertion(action, signal);
+          if (signal.aborted) {
+            return;
+          }
+        }
+        if (action === "register") {
+          await registerPasskey(proof, signal);
+        } else {
+          submitForm(form, proof);
+        }
+        dialog.close();
+      } catch (error) {
+        if (!signal.aborted) {
+          controller = null;
+          setBusy(false);
+          problem.textContent = error.name === "NotAllowedError"
+            ? "Passkey confirmation was canceled or timed out. Try again."
+            : "Could not confirm this change. Check your credentials or sign in again.";
+          problem.hidden = false;
+          password.focus();
+        }
+      }
+    };
+
+    const openConfirmation = (source) => {
+      const action = source.dataset.securityAction;
+      const restore = action === "restore";
+      const register = action === "register";
+      const sessions = action === "sessions";
+      pending = { action, form: register ? null : source };
+      password.value = "";
+      problem.hidden = true;
+      setBusy(false);
+      if (passkey) {
+        passkey.hidden = !supported || restore;
+      }
+      let title;
+      let detail;
+      if (restore) {
+        const filename = source.elements.filename?.value || source.elements.backup_file.files[0].name;
+        title = "Restore this backup?";
+        detail = "Replace all current app data with " + filename + ". This requires your password.";
+      } else if (register) {
+        title = "Create a passkey?";
+        detail = "Confirm your identity before setting up device sign-in.";
+      } else if (sessions) {
+        title = "Sign out of all devices?";
+        detail = "This ends every web session, including this one.";
+      } else {
+        title = "Remove this passkey?";
+        detail = "The passkey created " + source.dataset.created + " will no longer work for sign-in.";
+      }
+      document.getElementById("security-title").textContent = title;
+      document.getElementById("security-detail").textContent = detail;
+      dialog.showModal();
+    };
+
+    confirmation.addEventListener("submit", (event) => {
+      event.preventDefault();
+      confirmAction(false);
+    });
+    passkey?.addEventListener("click", () => confirmAction(true));
+    document.getElementById("security-cancel").addEventListener("click", () => dialog.close());
+    const clearConfirmation = () => {
+      controller?.abort();
+      controller = null;
+      pending = null;
+      password.value = "";
+    };
+    dialog.addEventListener("close", clearConfirmation);
+    window.addEventListener("pagehide", () => {
+      clearConfirmation();
+      dialog.close();
+    });
+
+    for (const form of document.querySelectorAll("form[data-security-action]")) {
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        openConfirmation(form);
+      });
+      form.querySelector('button[type="submit"]').disabled = false;
     }
-    button.addEventListener("click", registerPasskey);
+    const register = document.getElementById("passkey-register-button");
+    if (register.dataset.securityAction) {
+      if (supported) {
+        register.addEventListener("click", () => openConfirmation(register));
+        register.disabled = false;
+      } else {
+        status.textContent = "Passkeys are unavailable in this browser. You can still confirm changes with your password.";
+        status.hidden = false;
+      }
+    }
   })();
 </script>
 {% endblock %}

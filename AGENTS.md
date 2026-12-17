@@ -101,15 +101,24 @@ backward-compatibility handling.
   odometer calculation, retention cleanup, or the trip processor lock. The background
   `AutomaticTripProcessor` owns all derived processing on its next pass.
 
+**[Browser authentication](.vscode/SKILL-api-and-web-routes.md#web-login-authentication)**
+- Keep browser middleware separate from the API and all four OwnTracks aliases. Review
+  [security.py](trip_tracker/web/security.py), [auth.py](trip_tracker/web/auth.py) and the
+  nginx browser includes together. Use [the upgrade guide](INSTALL.md#browser-login-and-upgrade).
+- Require an active PostgreSQL session on protected pages. Enforce idle and absolute deadlines,
+  revoke on logout, and never accept the old cookie-only login flag. The default private limits
+  are 24 hours idle and 14 days total. See the [migration guide](.vscode/SKILL-database-migrations.md) for backup exclusions.
+- Check same-origin submissions, preserve CSP nonces, bound login bodies before parsing, and
+  restrict post-login navigation to known local pages. Keep the login page unbranded.
+
 **[login_failures.py](trip_tracker/services/login_failures.py)** — Web login audit logging
 - Stores structured PostgreSQL records for successful and failed web UI login attempts and emits
   the same safe audit events through console logging
-- Saves client IP details, submitted username, authentication method for successful logins,
-  failed-login password length, user agent, request path, lockout state, and UTC/local timestamps
-  without storing the raw password
-- Uses the same effective client key as login lockout and Cloudflare auto-blocking. The bundled
-  loopback-only web service origin passes Cloudflare's `CF-Connecting-IP` through when present; otherwise
-  the app falls back to the direct client.
+- Keep the method and account for successful logins. New failures omit submitted usernames
+  and password lengths. Never log passwords, assertions, session tokens or return queries.
+- Use the verified nginx visitor IP for audit, shared throttles and automatic Cloudflare blocks.
+  With no trusted connector ranges use browser backoff plus the overall nginx limit. Leave visitor
+  filtering and automatic blocks disabled. Never trust a browser-supplied forwarding header.
 - Feeds the Diagnostics successful-login and failed-login tables, per-row failed-login hide
   controls, per-row Cloudflare block buttons, and the raw download endpoint; the failed-login card
   intentionally has no separate footer refresh or download buttons
@@ -125,8 +134,10 @@ backward-compatibility handling.
 **[passkeys.py](trip_tracker/services/passkeys.py)** — WebAuthn passkey login
 - Generates and verifies WebAuthn registration and authentication ceremonies with `py_webauthn`
 - Stores passkeys in `passkey_credentials` for the single configured `WEB_LOGIN_USERNAME`
-- Keeps registration behind an authenticated Diagnostics session; unauthenticated routes are
-  limited to login challenge generation and assertion verification
+- Require an exact HTTPS origin in production and derive the RP hostname when omitted. Require
+  user verification and single-use two-minute challenges. Only login options and assertion
+  verification are public. Adding or removing a key and signing out all devices require a
+  private session, a CSRF token and fresh password or verified existing passkey proof.
 - Failed passkey assertions use the same audit log, temporary lockout, and Cloudflare auto-block
   path as failed password logins
 - Successful registration and sign-in set the non-secret browser-local preference
@@ -180,16 +191,17 @@ backward-compatibility handling.
   amount
 
 **[backups.py](trip_tracker/services/backups.py)** — Full app data backup and restore
-- Creates a gzip-compressed JSON backup of every SQLAlchemy app table plus OwnTracks waypoint export
+- Creates a gzip-compressed JSON backup of durable app tables including passkeys and the OwnTracks
+  waypoint export. Exclude sessions, challenges and login counters.
 - Restores validated backup files transactionally by replacing current app table rows
 - Creates a startup automatic backup followed by 6-hour automatic full-data backups when
   `AUTOMATIC_BACKUPS_ENABLED=true`, stores them in `AUTOMATIC_BACKUP_DIR`, and prunes to the
   newest 4 recent automatic backups plus one daily backup for each of the prior 2 days
 - Pauses on shared-storage failures, including stale file handles, retries every
   `AUTOMATIC_BACKUP_RETRY_SECONDS`, and resumes the 6-hour schedule only after a successful backup
-- Backs Diagnostics full backup/restore controls, retained automatic-backup downloads, and retained
-  automatic-backup restore; backup download and restore require web login, restore also requires
-  typed confirmation, and startup-created backup rows are labeled as Startup
+- Require web login for backup downloads. Both restore forms require a private session,
+  a CSRF token, the current password and typed `RESTORE` confirmation. Label startup-created
+  backup rows as Startup.
 - Accepts the pre-1.5 `mileage_logger.full_backup` format marker and recognizes pre-1.5 automatic
   backup filenames so a product rename never strands existing safety backups. New files must use
   Trip Tracker identifiers.
@@ -287,7 +299,8 @@ dates. Manual trips are not restricted by those indexes.
   `APP_HEALTH_DISK_CRITICAL_FREE_MB`,
   `APP_HEALTH_STATE_PATH`, `POSTGRES_DATA_VOLUME`, `WEB_API_KEY`,
   `OWNTRACKS_ENCRYPTION_KEY`, `PASSKEY_RP_NAME`,
-  `PASSKEY_RP_ID`, `PASSKEY_ORIGIN`
+  `PASSKEY_RP_ID`, `PASSKEY_ORIGIN`, `WEB_TRUSTED_PROXY_CIDRS`, `WEB_SESSION_IDLE_SECONDS`,
+  `WEB_SESSION_MAX_SECONDS`
 - See [README.md](README.md#Useful-Docker-environment-options) for all options
 
 ### Visual Design and Color Palette
@@ -360,7 +373,7 @@ dates. Manual trips are not restricted by those indexes.
 ### Adding a Web Page
 1. Create Jinja2 template in `web/templates/`
 2. Add route to [web/routes.py](trip_tracker/web/routes.py)
-3. Use `authenticate_web_credentials` if page should require login
+3. Keep the page protected by the default web login middleware. Do not add it to public routes.
 4. Pass context dict to `templates.TemplateResponse()`
 
 ### Trips Page Editing Boundaries
@@ -464,9 +477,8 @@ dates. Manual trips are not restricted by those indexes.
    failed-login IPs and manually entered valid IPs through app-managed Cloudflare zone IP Access
    Rules. Manual blocks require a reason, automatic blocks record the failed-login threshold
    reason, and the app-managed blocked-IP list shows each reason with an Auto or Manual pill plus a
-   remove button that deletes the Cloudflare rule and local row. Automatic blocking occurs after
-   the configured consecutive failed-login threshold and successful login resets that IP's
-   consecutive count. Diagnostics paginates successful-login rows, failed-login rows, and
+   remove button that deletes the Cloudflare rule and local row. Only a verified visitor failing sign-in can trigger automatic blocking
+   at the configured threshold. Successful login resets that IP's count. Diagnostics paginates successful-login rows, failed-login rows, and
    app-managed Cloudflare blocks in compact 10-row pages; successful-login rows show a Password or
    Passkey method pill instead of an account column. On mobile, pagination keeps First, Previous,
    Next, and Last in one full-width row with the page count as text below. Pagination controls
@@ -474,16 +486,16 @@ dates. Manual trips are not restricted by those indexes.
    keeping normal links as a fallback. Failed-login row block buttons must use the failed-login
    table's corrected effective client IP.
 6. Diagnostics includes a Configure Passkey card for the single configured web user. Passkey
-   creation requires an authenticated web session, lists configured passkeys, and removes only the
+   management requires a freshly confirmed private session and removes only the
    selected local credential row. Passkey login failures must stay on the same failed-login audit,
    lockout, and Cloudflare auto-block path as password login failures.
 7. Use Diagnostics `Download Full Backup` before destructive deployment or database work. The
    backup/restore card is at the bottom of the page, and the manual full-backup
-   download control sits with the lower upload-restore controls. Restore replaces all app table
-   data from a validated `.json.gz` backup and is enabled only when web login is configured.
+   download control sits with the lower upload-restore controls. Restore replaces durable app data
+   from a validated `.json.gz` backup and revokes browser sessions and challenges.
    Diagnostics also lists retained automatic backups from `AUTOMATIC_BACKUP_DIR`; each retained
    backup can be downloaded individually, startup-created files are labeled, and the selected file
-   can be restored after typed `RESTORE` confirmation.
+   can be restored with a private session, current password, CSRF and typed `RESTORE` confirmation.
 8. Diagnostics groups the top cards together in this order: Application, System Status, Data,
    Latest Records, OwnTracks State, Manual Odometer, EIA API, Configure Passkey, and Hard Drive
    Space. Keep the group at three cards per row on desktop and one card per row on mobile. The
@@ -590,7 +602,7 @@ See [INSTALL.md](INSTALL.md) for complete Docker and Portainer setup guide.
   before limp mode starts.
 - Daily gas snapshots run as an app-container background scheduler; there is no separate
   `gas-snapshot` Compose service.
-- Diagnostics page available at `http://server/diagnostics`
+- Use HTTPS for the Diagnostics page at `/diagnostics`
 - Public web service exposes rendered web pages and OwnTracks ingestion only; `/api/health`, admin API
   routes, `/docs`, `/redoc`, and `/openapi.json` are intentionally not internet-facing.
 - Public web service serves custom, unbranded end-user error pages from `deploy/nginx/error-pages/` for
@@ -598,11 +610,9 @@ See [INSTALL.md](INSTALL.md) for complete Docker and Portainer setup guide.
   switch to home for authenticated browsers. Browser/static proxy locations intercept upstream app
   errors so missing page URLs show those custom pages; OwnTracks API proxy locations do not
   intercept errors, so API clients keep JSON responses.
-- Public web service passes Cloudflare's `CF-Connecting-IP` through to the app when present. The app uses
-  that effective client IP for login lockouts, login audit rows, and Cloudflare auto-blocks.
-- Passkey login derives its WebAuthn origin from `PASSKEY_ORIGIN`, the browser `Origin` header, or
-  trusted reverse-proxy scheme/host headers. For public Cloudflare Tunnel deployments, verify the
-  browser origin is the public HTTPS URL or set `PASSKEY_ORIGIN` and `PASSKEY_RP_ID` explicitly.
+- Deploy matching app and nginx images. Set `WEB_TRUSTED_PROXY_CIDRS` on both only for
+  isolated, verified tunnel peers. Leave the app port private. Set `PASSKEY_ORIGIN` for production
+  Device Sign-In. Without an origin, keep password login and OwnTracks available.
 - Diagnostics includes authenticated full data backup and restore controls for app database rows
   and saved OwnTracks waypoint export. Automatic 6-hour backups are stored under
   `AUTOMATIC_BACKUP_DIR`, defaulting to `/data/backups` on the dedicated `HOST_BACKUP_DIR` bind

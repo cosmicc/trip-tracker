@@ -3,10 +3,11 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
-const script = readFileSync('trip_tracker/web/templates/login.html', 'utf8').split('<script>')[1].split('</script>')[0];
+const loginPage = readFileSync('trip_tracker/web/templates/login.html', 'utf8');
+const script = loginPage.match(/<script nonce="{{ request\.state\.csp_nonce }}">([\s\S]*?)<\/script>/)[1];
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function browser({ recognized = false, publicDevice = false, storageBlocked = false, cancel = false, pending = false, verifyFails = false } = {}) {
+function browser({ recognized = false, publicDevice = false, storageBlocked = false, cancel = false, pending = false, verifyFails = false, redirectUrl = '/trips' } = {}) {
   const elements = Object.fromEntries(['passkey-login-button', 'passkey-login-error', 'public-device-checkbox', 'passkey-public-device-message', 'form'].map(id => [id, {
     checked: id === 'public-device-checkbox' && publicDevice, hidden: true,
     dataset: { nextUrl: '/trips' }, listeners: {}, setAttribute() {},
@@ -16,7 +17,9 @@ function browser({ recognized = false, publicDevice = false, storageBlocked = fa
   let credentialCalls = 0;
   const context = {
     document: { getElementById: id => elements[id], querySelector: () => elements.form },
-    window: { PublicKeyCredential: {}, location: { assign: url => redirects.push(url) } },
+    window: { PublicKeyCredential: {}, location: {
+      origin: 'https://tracker.example', assign: url => redirects.push(url),
+    } },
     localStorage: {
       getItem() { if (storageBlocked) throw Error('blocked'); return recognized ? 'true' : null; },
       setItem(...args) { if (storageBlocked) throw Error('blocked'); writes.push(args); },
@@ -32,9 +35,9 @@ function browser({ recognized = false, publicDevice = false, storageBlocked = fa
     fetch: async (url, options) => {
       requests.push(url);
       assert.equal(JSON.parse(options.body).public_device, false);
-      return { ok: !(verifyFails && url.endsWith('verify')), json: async () => url.endsWith('options') ? { challenge: 'YQ', allowCredentials: [] } : { redirect_url: '/trips' } };
+      return { ok: !(verifyFails && url.endsWith('verify')), json: async () => url.endsWith('options') ? { challenge: 'YQ', allowCredentials: [] } : { redirect_url: redirectUrl } };
     },
-    AbortController, ArrayBuffer, Uint8Array, atob, btoa,
+    AbortController, ArrayBuffer, Uint8Array, URL, atob, btoa,
   };
   vm.runInNewContext(script, context);
   return { elements, requests, redirects, writes, calls: () => credentialCalls };
@@ -51,6 +54,27 @@ test('unrecognized browser stays idle and manual success recognizes it', async (
   const b = browser(); await flush(); assert.equal(b.calls(), 0);
   await b.elements['passkey-login-button'].listeners.click();
   assert.equal(b.calls(), 1); assert.equal(b.writes.length, 1);
+});
+test('passkey navigation preserves the selected month and rejects nonlocal destinations', async () => {
+  const local = '/trips?year=2026&month=12';
+  const recognized = browser({ recognized: true, redirectUrl: local });
+  await flush();
+  assert.deepEqual(recognized.redirects, [local]);
+  for (const redirectUrl of [
+    'https://outside.example/trips', '//outside.example/trips', '/\\outside.example/trips',
+    'https://tracker.example//outside.example', '/login', '/api/health', 'https://[',
+  ]) {
+    const b = browser({ redirectUrl });
+    await b.elements['passkey-login-button'].listeners.click();
+    assert.deepEqual(b.redirects, ['/']);
+  }
+});
+test('a malformed sign-in result cannot mark the browser as recognized', async () => {
+  const b = browser({ redirectUrl: null });
+  await b.elements['passkey-login-button'].listeners.click();
+  assert.deepEqual(b.redirects, []);
+  assert.deepEqual(b.writes, []);
+  assert.equal(b.elements['passkey-login-error'].hidden, false);
 });
 test('public-device mode does not attempt automatic sign-in', async () => {
   const b = browser({ recognized: true, publicDevice: true }); await flush();
