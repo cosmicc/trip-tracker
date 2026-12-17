@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
@@ -32,6 +33,7 @@ from trip_tracker.models import (
     Trip,
     TripProcessingCheckpoint,
     WebLoginAudit,
+    WebLoginThrottle,
 )
 from trip_tracker.services.app_health import AppHealthIssue, AppHealthSnapshot
 from trip_tracker.services.backups import create_automatic_backup, list_automatic_backup_files
@@ -55,12 +57,12 @@ from trip_tracker.services.mileage import (
     WAYPOINT_TRIP_NOTE,
     haversine_miles,
 )
+from trip_tracker.services.passkeys import passkey_user_handle_text
 from trip_tracker.services.runtime_status import (
     RuntimeDatabaseStatus,
     RuntimeStatus,
     build_runtime_status,
 )
-from trip_tracker.web.auth import FAILED_LOGIN_ATTEMPTS
 from trip_tracker.web.routes import (
     _current_year_month,
     _dashboard_distance_summary,
@@ -117,6 +119,16 @@ def _store_login_audit(
     return audit
 
 
+@pytest.fixture(autouse=True)
+def _isolate_web_sessions():
+    """Restore the application session factory after each isolated test database."""
+    original = app.state.web_session_factory
+    try:
+        yield
+    finally:
+        app.state.web_session_factory = original
+
+
 def _test_client_session(
     *,
     client_host: str = "testclient",
@@ -137,6 +149,7 @@ def _test_client_session(
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.state.web_session_factory = session_factory
     return TestClient(app, client=(client_host, 50000)), session_factory
 
 
@@ -248,7 +261,6 @@ def test_database_outage_content_fetch_renders_limp_mode_fragment(monkeypatch) -
 def test_database_outage_limp_mode_hides_top_navigation(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -295,7 +307,6 @@ def test_database_outage_limp_mode_hides_top_navigation(
         assert 'action="/logout"' not in response.text
         assert 'aria-disabled="true"' not in response.text
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -529,7 +540,6 @@ def test_paginated_owntracks_entries_loads_requested_page() -> None:
 
 
 def test_web_login_redirects_browser_pages_when_configured(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -544,12 +554,10 @@ def test_web_login_redirects_browser_pages_when_configured(monkeypatch) -> None:
         assert response.status_code == 303
         assert response.headers["location"].startswith("/login?next=")
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_login_leaves_api_routes_open(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -564,12 +572,10 @@ def test_web_login_leaves_api_routes_open(monkeypatch) -> None:
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_login_accepts_configured_credentials(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -605,12 +611,10 @@ def test_web_login_accepts_configured_credentials(monkeypatch) -> None:
         assert success_entries[0].authentication_method_label == "Password"
         assert "secret-password" not in json.dumps(stored_payload)
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_login_rejects_invalid_credentials(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -641,13 +645,12 @@ def test_web_login_rejects_invalid_credentials(monkeypatch) -> None:
         with session_factory() as db:
             assert db.scalar(select(func.count(WebLoginAudit.id))) == 1
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_login_records_failed_attempt_audit_log(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
+        web_trusted_proxy_cidrs="192.0.2.0/24",
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
         web_login_username="admin",
@@ -667,6 +670,7 @@ def test_web_login_records_failed_attempt_audit_log(monkeypatch) -> None:
             headers={
                 "User-Agent": "ExampleBrowser/1.0",
                 "CF-Connecting-IP": "198.51.100.77",
+                "X-Trip-Tracker-Client-IP": "198.51.100.77",
                 "X-Real-IP": "203.0.113.10",
                 "X-Forwarded-For": "203.0.113.10, 10.0.0.8",
                 "X-Forwarded-Proto": "https",
@@ -680,23 +684,22 @@ def test_web_login_records_failed_attempt_audit_log(monkeypatch) -> None:
         assert payload["event"] == "web_login_failed"
         assert payload["client_ip"] == "198.51.100.77"
         assert payload["cf_connecting_ip"] == "198.51.100.77"
-        assert payload["username"] == "admin"
-        assert payload["password_length"] == len("wrong-password")
+        assert "username" not in payload
+        assert "password_length" not in payload
         assert payload["user_agent"] == "ExampleBrowser/1.0"
         assert payload["reason"] == "invalid_credentials"
         assert payload["next_url"] == "/diagnostics"
         assert payload["failed_count"] == 1
         assert "wrong-password" not in json.dumps(payload)
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
-def test_web_login_uses_cloudflare_client_ip_when_header_is_present(
+def test_web_login_uses_cloudflare_client_ip_when_proxy_verifies_it(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
+        web_trusted_proxy_cidrs="192.0.2.0/24",
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
         web_login_username="admin",
@@ -715,6 +718,7 @@ def test_web_login_uses_cloudflare_client_ip_when_header_is_present(
             },
             headers={
                 "CF-Connecting-IP": "198.51.100.77",
+                "X-Trip-Tracker-Client-IP": "198.51.100.77",
                 "X-Real-IP": "198.51.100.78",
                 "X-Forwarded-For": "198.51.100.79, 172.18.0.5",
             },
@@ -727,9 +731,10 @@ def test_web_login_uses_cloudflare_client_ip_when_header_is_present(
         assert payload["client_ip"] == "198.51.100.77"
         assert payload["direct_client_ip"] == "203.0.113.88"
         assert payload["cf_connecting_ip"] == "198.51.100.77"
-        assert list(FAILED_LOGIN_ATTEMPTS) == ["198.51.100.77"]
+        with session_factory() as db:
+            keys = db.scalars(select(WebLoginThrottle.client_key)).all()
+            assert keys == ["198.51.100.77"]
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -843,7 +848,6 @@ def test_failed_login_entries_ignore_forwarding_headers_after_audit_write() -> N
 
 
 def test_web_login_page_does_not_disclose_app_name(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -868,7 +872,6 @@ def test_web_login_page_does_not_disclose_app_name(monkeypatch) -> None:
         assert "/static/icons/trip-tracker" not in response.text
         assert "<title>Sign In</title>" in response.text
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -887,7 +890,7 @@ def test_public_device_checkbox_disables_and_restores_device_sign_in(monkeypatch
             db.add(
                 PasskeyCredential(
                     credential_id="public-device-passkey",
-                    user_handle="public-device-user",
+                    user_handle=passkey_user_handle_text(settings),
                     username="admin",
                     public_key="public-key",
                     transports=[],
@@ -979,7 +982,6 @@ def test_passkey_login_rejects_public_device_mode(monkeypatch) -> None:
 
 
 def test_login_page_shows_device_sign_in_when_passkey_exists(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -994,7 +996,7 @@ def test_login_page_shows_device_sign_in_when_passkey_exists(monkeypatch) -> Non
             db.add(
                 PasskeyCredential(
                     credential_id="YWJj",
-                    user_handle="user-handle",
+                    user_handle=passkey_user_handle_text(settings),
                     username="admin",
                     public_key="public-key",
                     transports=[],
@@ -1009,12 +1011,10 @@ def test_login_page_shows_device_sign_in_when_passkey_exists(monkeypatch) -> Non
         assert "/passkeys/login/options" in response.text
         assert response.text.index("Continue") < response.text.index("Device Sign-In")
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_passkey_login_options_stay_open_and_use_browser_origin(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1029,7 +1029,7 @@ def test_passkey_login_options_stay_open_and_use_browser_origin(monkeypatch) -> 
             db.add(
                 PasskeyCredential(
                     credential_id="YWJj",
-                    user_handle="user-handle",
+                    user_handle=passkey_user_handle_text(settings),
                     username="admin",
                     public_key="public-key",
                     transports=[],
@@ -1038,7 +1038,7 @@ def test_passkey_login_options_stay_open_and_use_browser_origin(monkeypatch) -> 
             db.commit()
 
         response = client.post(
-            "/passkeys/login/options",
+            "https://mileage.example/passkeys/login/options",
             json={"next_url": "/diagnostics"},
             headers={"Origin": "https://mileage.example"},
         )
@@ -1048,12 +1048,10 @@ def test_passkey_login_options_stay_open_and_use_browser_origin(monkeypatch) -> 
         assert payload["rpId"] == "mileage.example"
         assert payload["allowCredentials"][0]["id"] == "YWJj"
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_passkey_login_verify_authenticates_session(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1067,7 +1065,7 @@ def test_passkey_login_verify_authenticates_session(monkeypatch) -> None:
         with session_factory() as db:
             passkey = PasskeyCredential(
                 credential_id="YWJj",
-                user_handle="user-handle",
+                user_handle=passkey_user_handle_text(settings),
                 username="admin",
                 public_key="public-key",
                 transports=[],
@@ -1076,7 +1074,7 @@ def test_passkey_login_verify_authenticates_session(monkeypatch) -> None:
             db.commit()
             passkey_id = passkey.id
 
-        def verify_passkey(db: Session, _request, _payload):
+        def verify_passkey(db: Session, _request, _payload, _settings):
             return db.get(PasskeyCredential, passkey_id)
 
         monkeypatch.setattr(
@@ -1105,12 +1103,10 @@ def test_passkey_login_verify_authenticates_session(monkeypatch) -> None:
         assert "Passkey" in success_section
         assert "Password" not in success_section
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_failed_passkey_login_records_audit_entry(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1121,7 +1117,7 @@ def test_failed_passkey_login_records_audit_entry(monkeypatch) -> None:
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
     client, session_factory = _test_client_session()
     try:
-        def reject_passkey(_db, _request, _payload):
+        def reject_passkey(_db, _request, _payload, _settings):
             from trip_tracker.services.passkeys import PasskeyCeremonyError
 
             raise PasskeyCeremonyError("invalid")
@@ -1140,14 +1136,12 @@ def test_failed_passkey_login_records_audit_entry(monkeypatch) -> None:
             payload = db.scalar(select(WebLoginAudit)).payload
         assert payload["event"] == "web_login_failed"
         assert payload["reason"] == "invalid_passkey"
-        assert payload["password_length"] == 0
+        assert "password_length" not in payload
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_layout_includes_mobile_install_metadata(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1241,14 +1235,12 @@ def test_web_layout_includes_mobile_install_metadata(monkeypatch) -> None:
         assert "position: fixed;\n    right: 0;\n    bottom: 0;" not in response.text
         assert "calc(20px + env(safe-area-inset-bottom))" in response.text
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_login_page_has_no_top_navigation_for_unauthenticated_session(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1267,7 +1259,6 @@ def test_login_page_has_no_top_navigation_for_unauthenticated_session(
         assert '<a class="nav-link nav-link-home"' not in response.text
         assert '<button type="submit" class="nav-logout"' not in response.text
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -1332,7 +1323,6 @@ def test_authenticated_pages_use_compact_page_intro_and_footer_layout() -> None:
 
 
 def test_install_assets_stay_available_when_web_login_is_enabled(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -1386,7 +1376,6 @@ def test_install_assets_stay_available_when_web_login_is_enabled(monkeypatch) ->
         assert svg_icon_response.headers["content-type"].startswith("image/svg+xml")
         assert "data:image/png;base64," in svg_icon_response.text
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -2176,7 +2165,6 @@ def test_dashboard_replaces_vehicle_mpg_with_location_state(monkeypatch) -> None
 
 
 def test_web_login_temporarily_locks_repeated_failures(monkeypatch) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -2222,17 +2210,16 @@ def test_web_login_temporarily_locks_repeated_failures(monkeypatch) -> None:
             "locked_out",
         ]
         assert payloads[-1]["lockout_applied"] is True
-        assert payloads[-1]["password_length"] == len("secret-password")
+        assert "password_length" not in payloads[-1]
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_web_login_auto_blocks_cloudflare_ip_after_five_consecutive_failures(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
+        web_trusted_proxy_cidrs="192.0.2.0/24",
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
         web_login_username="admin",
@@ -2266,7 +2253,10 @@ def test_web_login_auto_blocks_cloudflare_ip_after_five_consecutive_failures(
                     "password": "wrong-password",
                     "next_url": "/diagnostics",
                 },
-                headers={"CF-Connecting-IP": "198.51.100.55"},
+                headers={
+                    "CF-Connecting-IP": "198.51.100.55",
+                    "X-Trip-Tracker-Client-IP": "198.51.100.55",
+                },
             )
             assert response.status_code == 200
 
@@ -2280,15 +2270,14 @@ def test_web_login_auto_blocks_cloudflare_ip_after_five_consecutive_failures(
             assert block.reason == "5 consecutive failed web login attempts"
             assert block.failure_count == 5
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
-def test_cloudflare_header_controls_auto_block_when_present(
+def test_verified_visitor_controls_auto_block(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
+        web_trusted_proxy_cidrs="192.0.2.0/24",
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
         web_login_username="admin",
@@ -2322,7 +2311,10 @@ def test_cloudflare_header_controls_auto_block_when_present(
                     "password": "wrong-password",
                     "next_url": "/diagnostics",
                 },
-                headers={"CF-Connecting-IP": "198.51.100.55"},
+                headers={
+                    "CF-Connecting-IP": "198.51.100.55",
+                    "X-Trip-Tracker-Client-IP": "198.51.100.55",
+                },
             )
             assert response.status_code == 200
 
@@ -2334,15 +2326,14 @@ def test_cloudflare_header_controls_auto_block_when_present(
                 block.reason == "2 consecutive failed web login attempts" for block in blocks
             )
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_successful_web_login_resets_consecutive_failures_before_auto_block(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
+        web_trusted_proxy_cidrs="192.0.2.0/24",
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
         web_login_username="admin",
@@ -2373,7 +2364,10 @@ def test_successful_web_login_resets_consecutive_failures_before_auto_block(
                     "password": "wrong-password",
                     "next_url": "/diagnostics",
                 },
-                headers={"CF-Connecting-IP": "198.51.100.56"},
+                headers={
+                    "CF-Connecting-IP": "198.51.100.56",
+                    "X-Trip-Tracker-Client-IP": "198.51.100.56",
+                },
             )
             assert response.status_code == 200
 
@@ -2384,7 +2378,10 @@ def test_successful_web_login_resets_consecutive_failures_before_auto_block(
                 "password": "secret-password",
                 "next_url": "/diagnostics",
             },
-            headers={"CF-Connecting-IP": "198.51.100.56"},
+            headers={
+                "CF-Connecting-IP": "198.51.100.56",
+                "X-Trip-Tracker-Client-IP": "198.51.100.56",
+            },
             follow_redirects=False,
         )
         assert success_response.status_code == 303
@@ -2396,13 +2393,15 @@ def test_successful_web_login_resets_consecutive_failures_before_auto_block(
                 "password": "wrong-password",
                 "next_url": "/diagnostics",
             },
-            headers={"CF-Connecting-IP": "198.51.100.56"},
+            headers={
+                "CF-Connecting-IP": "198.51.100.56",
+                "X-Trip-Tracker-Client-IP": "198.51.100.56",
+            },
         )
         assert response.status_code == 200
         with session_factory() as db:
             assert db.scalar(select(CloudflareIPBlock)) is None
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -2962,7 +2961,6 @@ def test_diagnostics_failed_login_block_button_uses_resolved_client_ip(
 def test_diagnostics_passkey_card_lists_registers_and_removes_passkeys(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     settings = Settings(
         database_url="sqlite://",
         secret_key=TEST_SECRET_KEY,
@@ -2972,11 +2970,12 @@ def test_diagnostics_passkey_card_lists_registers_and_removes_passkeys(
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
     client, session_factory = _test_client_session()
+    client.base_url = "https://testserver"
     try:
         with session_factory() as db:
             passkey = PasskeyCredential(
                 credential_id="YWJj",
-                user_handle="user-handle",
+                user_handle=passkey_user_handle_text(settings),
                 username="admin",
                 public_key="public-key",
                 device_type="multi_device",
@@ -2998,12 +2997,18 @@ def test_diagnostics_passkey_card_lists_registers_and_removes_passkeys(
             follow_redirects=False,
         )
         diagnostics_response = client.get("/diagnostics")
+        proof = {
+            "csrf_token": diagnostics_response.context["csrf_token"],
+            "current_password": "secret-password",
+        }
         options_response = client.post(
             "/diagnostics/passkeys/register/options",
-            headers={"Origin": "https://mileage.example"},
+            headers={"Origin": "https://testserver"},
+            json=proof,
         )
         delete_response = client.post(
             f"/diagnostics/passkeys/{passkey_id}/delete",
+            data=proof,
             follow_redirects=False,
         )
 
@@ -3020,20 +3025,18 @@ def test_diagnostics_passkey_card_lists_registers_and_removes_passkeys(
         assert "Synced" in passkey_section
         assert f"/diagnostics/passkeys/{passkey_id}/delete" in passkey_section
         assert options_response.status_code == 200
-        assert options_response.json()["rp"]["id"] == "mileage.example"
+        assert options_response.json()["rp"]["id"] == "testserver"
         assert delete_response.status_code == 303
         assert delete_response.headers["location"] == "/diagnostics#passkeys"
         with session_factory() as db:
             assert db.get(PasskeyCredential, passkey_id) is None
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_diagnostics_hides_failed_login_entry_without_deleting_audit(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     payload = {
         "event": "web_login_failed",
         "occurred_at_utc": "2026-06-19T12:00:00Z",
@@ -3105,14 +3108,12 @@ def test_diagnostics_hides_failed_login_entry_without_deleting_audit(
             assert hidden_entry.entry_id == entry.entry_id
             assert hidden_entry.client_ip == "203.0.113.10"
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
 def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_block(
     monkeypatch,
 ) -> None:
-    FAILED_LOGIN_ATTEMPTS.clear()
     payload = {
         "event": "web_login_failed",
         "occurred_at_utc": "2026-06-19T12:00:00Z",
@@ -3215,7 +3216,6 @@ def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_bloc
         with session_factory() as db:
             assert db.scalar(select(CloudflareIPBlock)) is None
     finally:
-        FAILED_LOGIN_ATTEMPTS.clear()
         app.dependency_overrides.clear()
 
 
@@ -3405,7 +3405,11 @@ def test_diagnostics_full_backup_download_and_restore_round_trip(monkeypatch) ->
 
         restore_response = client.post(
             "/diagnostics/restore",
-            data={"confirmation": "RESTORE"},
+            data={
+                "confirmation": "RESTORE",
+                "csrf_token": diagnostics_response.context["csrf_token"],
+                "current_password": "secret-password",
+            },
             files={
                 "backup_file": (
                     "trip-tracker-full-backup.json.gz",
@@ -3516,6 +3520,8 @@ def test_diagnostics_restores_retained_automatic_backup(monkeypatch, tmp_path) -
             data={
                 "filename": backup_result.backup_file.filename,
                 "confirmation": "RESTORE",
+                "csrf_token": diagnostics_response.context["csrf_token"],
+                "current_password": "secret-password",
             },
         )
 
@@ -5309,7 +5315,7 @@ def test_diagnostics_manual_odometer_card_shows_current_odometer() -> None:
     assert "Hard Drive Space" in api_tests_section
     assert "Used space as a share of each drive" in rendered
     assert "drive-space-track" in rendered
-    assert 'style="width: 62.0%"' in rendered
+    assert 'value="62.0"' in rendered
     disk_details_start = rendered.index('<dl class="diagnostic-list">', hard_drive_start)
     assert hard_drive_start < disk_details_start < state_log_start
     assert "Database Data" not in rendered

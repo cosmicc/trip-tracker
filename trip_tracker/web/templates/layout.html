@@ -19,7 +19,7 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     {% endif %}
     <title>{% if hide_app_chrome %}Service Temporarily Unavailable{% else %}Trip Tracker{% endif %}</title>
-    <style>
+    <style{% if request is defined and request.state.csp_nonce %} nonce="{{ request.state.csp_nonce }}"{% endif %}>
       {% include "styles.css" %}
     </style>
   </head>
@@ -132,7 +132,7 @@
       {% block content %}{% endblock %}
     </main>
     {% if not hide_app_chrome %}
-    <script>
+    <script{% if request is defined and request.state.csp_nonce %} nonce="{{ request.state.csp_nonce }}"{% endif %}>
       {% if public_device_session %}
       (() => {
         if ("serviceWorker" in navigator) {

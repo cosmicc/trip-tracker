@@ -1480,6 +1480,48 @@ td input[type="text"] {
   font-size: 12px;
 }
 
+#passkeys form[data-security-action="sessions"] {
+  margin-top: 16px;
+}
+
+#security-confirmation {
+  width: min(440px, calc(100% - 32px));
+  padding: 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+#security-confirmation::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+
+#security-confirmation h2 {
+  margin-bottom: 8px;
+}
+
+#security-confirmation p {
+  color: var(--text-soft);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+#security-confirmation input {
+  min-width: 0;
+  font-size: 16px;
+}
+
+#security-confirmation .form-row {
+  margin-top: 18px;
+}
+
+#security-confirmation #security-error {
+  color: var(--danger);
+  margin: 12px 0 0;
+}
+
 .panel-toolbar {
   display: flex;
   align-items: flex-start;
@@ -1642,6 +1684,8 @@ td input[type="text"] {
 }
 
 .drive-space-track {
+  display: block;
+  appearance: none;
   width: 100%;
   height: 9px;
   overflow: hidden;
@@ -1651,10 +1695,15 @@ td input[type="text"] {
   box-shadow: inset 0 0 0 1px rgba(244, 239, 230, 0.05);
 }
 
-.drive-space-fill {
-  display: block;
-  height: 100%;
-  border-radius: 5px 0 0 5px;
+.drive-space-track::-webkit-progress-bar {
+  background: transparent;
+}
+
+.drive-space-track::-webkit-progress-value {
+  background: #4ade80;
+}
+
+.drive-space-track::-moz-progress-bar {
   background: #4ade80;
 }
 

@@ -8,12 +8,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.sessions import SessionMiddleware
 
 from trip_tracker.api.deps import WEB_API_AUTH_EXEMPT_PATHS, verify_web_api_auth
 from trip_tracker.api.routes import router as api_router
 from trip_tracker.config import get_settings
-from trip_tracker.database import engine, is_database_unavailable_error
+from trip_tracker.database import SessionLocal, engine, is_database_unavailable_error
 from trip_tracker.logging_config import configure_logging
 from trip_tracker.models import Base
 from trip_tracker.services.app_health import AppHealthMonitor
@@ -21,9 +20,10 @@ from trip_tracker.services.backups import automatic_backup_scheduler
 from trip_tracker.services.gas_prices import gas_snapshot_scheduler
 from trip_tracker.services.runtime_status import build_runtime_status
 from trip_tracker.services.trip_processor import AutomaticTripProcessor
-from trip_tracker.web.auth import enforce_web_login
+from trip_tracker.web.auth import BrowserSessionMiddleware, enforce_web_login
 from trip_tracker.web.routes import router as web_router
 from trip_tracker.web.routes import templates
+from trip_tracker.web.security import BrowserSecurityMiddleware
 
 settings = get_settings()
 trip_processor = AutomaticTripProcessor()
@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging("app")
     logger.info("Starting Trip Tracker app with console logging")
+    if settings.web_security_error:
+        logger.error("Browser login disabled. %s", settings.web_security_error)
     if settings.create_tables_on_startup:
         try:
             Base.metadata.create_all(bind=engine)
@@ -72,6 +74,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app.state.web_session_factory = SessionLocal
 
 
 def _is_limp_mode_fragment_request(request: Request) -> bool:
@@ -95,6 +98,11 @@ def _limp_mode_template_response(request: Request, *, fragment: bool):
         },
         headers={"X-Trip-Tracker-Limp-Mode": "true"},
     )
+
+
+@app.middleware("http")
+async def require_web_login(request: Request, call_next):
+    return await enforce_web_login(request, call_next)
 
 
 @app.middleware("http")
@@ -127,11 +135,6 @@ async def database_limp_mode(request: Request, call_next):
 
 
 @app.middleware("http")
-async def require_web_login(request: Request, call_next):
-    return await enforce_web_login(request, call_next)
-
-
-@app.middleware("http")
 async def require_web_api_bearer_auth(request: Request, call_next):
     path = request.url.path
     if (path == "/api" or path.startswith("/api/")) and path not in WEB_API_AUTH_EXEMPT_PATHS:
@@ -161,13 +164,8 @@ async def log_requests(request: Request, call_next):
     return response
 
 
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=settings.secret_key,
-    session_cookie="trip_tracker_session",
-    same_site="lax",
-    https_only=settings.web_session_cookie_secure,
-)
+app.add_middleware(BrowserSessionMiddleware, settings=settings)
+app.add_middleware(BrowserSecurityMiddleware, settings=settings)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(api_router, prefix="/api", tags=["api"])
 app.include_router(web_router, tags=["web"])

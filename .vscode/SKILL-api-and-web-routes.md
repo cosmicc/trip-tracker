@@ -350,9 +350,7 @@ templates = Jinja2Templates(directory=["web/templates"])
 
 @router.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, db: Session = Depends(get_db)) -> TemplateResponse:
-    # Protect page with login
-    await authenticate_web_credentials(request)
-    
+    # The web middleware has already checked this protected page.
     trips = db.scalars(select(Trip).limit(10)).all()
     
     return templates.TemplateResponse(
@@ -408,10 +406,7 @@ def my_page(
     request: Request,
     db: Session = Depends(get_db),
 ) -> TemplateResponse:
-    # Require login if enabled
-    if web_login_enabled():
-        authenticate_web_credentials(request)
-    
+    # The web middleware has already checked this protected page.
     trips = db.scalars(select(Trip)).all()
     
     return templates.TemplateResponse(
@@ -437,96 +432,52 @@ Edit `trip_tracker/web/templates/layout.html`:
 
 ## Web Login Authentication
 
-### Overview
+Use [the browser upgrade guide](../INSTALL.md#browser-login-and-upgrade) for deployment,
+recovery and rollback. Ship matching app and nginx images. Keep the following invariants.
 
-Session-based authentication with optional IP allowlist:
+### Request boundaries
 
-```env
-# Enable login
-SECRET_KEY=generate-a-long-random-value
-WEB_LOGIN_USERNAME=admin
-WEB_LOGIN_PASSWORD=secret
+- `BrowserSecurityMiddleware` handles origin and body checks before form parsing. Match the
+  browser limits in nginx and the app. Keep login at 16 KiB, passkey actions at 64 KiB, and
+  separate backup uploads. Preserve the aggregate limit and verified visitor limit. Keep all
+  four exact OwnTracks aliases, health and internal API authentication separate.
+- Preserve the public Host. In production require HTTPS origins for sensitive POSTs and
+  Secure, HttpOnly, SameSite=Lax cookies. Use fresh CSP nonces for inline script and style
+  blocks on login and Diagnostics. Keep sensitive HTML uncached and unframeable.
+- Keep `ttapp` private. Only nginx may supply `X-Trip-Tracker-Client-IP`. Check its immediate
+  peer against `WEB_TRUSTED_PROXY_CIDRS` before using a single valid `CF-Connecting-IP` for
+  visitor filtering, throttling, audit and automatic blocking. With trust unset, show
+  `unverified`, skip IP filtering and automatic blocks, and keep browser backoff. Retain
+  `CLOUDFLARE_IP_BLOCK_ALLOWLIST` for all app-managed block creation.
+- Preserve exact UTF-8 password comparisons. Invalid credentials and lockouts render a
+  generic status on `login.html` with HTTP 200. Never echo credentials. Both login methods
+  use `valid_next_path` and the browser also checks the destination origin.
 
-# Optional: Restrict by IP (CIDR notation)
-WEB_ALLOWED_CIDRS=192.168.1.0/24,10.8.0.0/24
+### Session and credential lifetime
 
-# Optional: override WebAuthn relying-party settings for passkeys
-PASSKEY_RP_NAME=Trip Tracker
-PASSKEY_RP_ID=mileage.example.com
-PASSKEY_ORIGIN=https://mileage.example.com
-
-# For local testing (disable HTTPS cookie)
-WEB_SESSION_COOKIE_SECURE=false
-```
-
-### Protecting Routes
-
-```python
-from trip_tracker.web.auth import authenticate_web_credentials
-
-@router.get("/protected-page")
-def protected_page(request: Request) -> TemplateResponse:
-    # Raises HTTPException(403) if not authenticated
-    authenticate_web_credentials(request)
-    return templates.TemplateResponse(request, "protected.html", {})
-```
-
-### Login Flows
-
-1. User visits `/` → redirected to `/login` if not authenticated
-2. User enters credentials
-3. System checks against `WEB_LOGIN_USERNAME` / `WEB_LOGIN_PASSWORD`
-4. On match: Session cookie set, user allowed access
-5. Failed attempts: Temporary lockout (`WEB_LOGIN_MAX_ATTEMPTS` x `WEB_LOGIN_LOCKOUT_SECONDS`)
-   and a structured audit record written to PostgreSQL
-6. Invalid username/password and lockout browser form responses render `login.html` with a top
-   status-line error and HTTP 200 so public browser error pages do not replace the form
-7. Lockout rejections are also failed login attempts and must be written to the same audit table
-8. Successful login stores a structured PostgreSQL audit row, then clears the
-   in-memory consecutive-failure state for that client IP
-9. When Cloudflare IP blocking is enabled, the app creates an app-managed Cloudflare zone IP
-   Access Rule after `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS` consecutive failures for the
-   same client IP. Diagnostics also supports manually entered valid IP addresses with a required
-   block reason.
-10. Passkey login uses `/passkeys/login/options` and `/passkeys/login/verify` as unauthenticated
-   ceremony endpoints for the login page. Registration and deletion stay behind authenticated
-   Diagnostics routes under `/diagnostics/passkeys/...`.
-11. `This is a public device` applies only to password login. It disables Device Sign-In while
-    checked, creates a 15-minute browser-activity session, skips service-worker registration, and
-    clears cookies/cache/storage on timeout or logout. Keep its explanation in an accessible
-    tooltip that appears when the full checkbox row is hovered or keyboard-focused.
-
-The login audit table must never store the submitted password value. Keep failed-login submitted
-username, password length, client IP/header details, user agent, request path, reason, attempt
-count, lockout state, and UTC/local timestamps available for Diagnostics. Keep successful-login
-submitted username, authentication method, client IP/header details, user agent, request path, and
-UTC/local timestamps available for the successful-login table. Successful-login rows should show a
-Password or Passkey method pill instead of an account column.
-Failed passkey assertions must use the same failed-login audit, lockout, and Cloudflare auto-block
-path as invalid passwords; use password length `0` and a passkey-specific reason such as
-`invalid_passkey`. Do not expose passkey registration without an authenticated Diagnostics session.
-The browser-local `trip_tracker.passkey_browser` preference is set only after verified passkey
-registration or login. It triggers one automatic login attempt per page load on any device type;
-it is only a UI preference and never an authentication credential. Keep manual login usable when
-storage is blocked, automatic attempts fail, or the user cancels. Abort pending browser ceremonies
-when public-device mode is selected or the password form submits, and prevent concurrent ceremonies.
-Use `node --test tests/passkey-login.test.cjs` to verify these browser-script behaviors.
-The app has one configured web user, so passkeys are stored for `WEB_LOGIN_USERNAME` in
-`passkey_credentials` rather than adding separate user-management flows.
-`WEB_LOGIN_USERNAME` and `WEB_LOGIN_PASSWORD` must be set together. When web login is enabled,
-`SECRET_KEY` must be changed from the default `change-me`; production Docker fails closed if the
-login credentials or session secret are missing. The bundled web service config is loopback-only and
-passes Cloudflare's `CF-Connecting-IP` through when present. The app uses that effective client IP
-for login audit rows, lockouts, and Cloudflare auto-block identity.
-When rendering Diagnostics from the audit table, use the stored effective client IP for
-successful-login and failed-login rows. Failed-login row block buttons must use the same visible,
-blockable client IP.
-Passkey verification must use the public browser origin. Prefer explicit `PASSKEY_ORIGIN` and
-`PASSKEY_RP_ID` for unusual reverse-proxy setups; otherwise the passkey service may derive them
-from the browser `Origin` header or trusted proxy scheme/host headers. Public passkey use requires
-HTTPS except for localhost testing.
-Keep `CLOUDFLARE_IP_BLOCK_ALLOWLIST` checks in front of both automatic and manual block actions so
-trusted IPs/CIDRs cannot be blocked by this app.
+- `enforce_web_login` verifies a server session before protected handlers. Never use a signed
+  flag as authority. Check revocation, account binding and both deadlines. Issue a new opaque
+  identifier on success and revoke it on logout. A database outage must fail closed.
+- Public device mode requires password sign-in. Only the activity POST extends its 15-minute
+  idle timer. Keep site-data cleanup on logout and timeout, and skip service-worker registration.
+- Sign-in options and verification under `/passkeys/login/` remain public. For production
+  passkeys require `PASSKEY_ORIGIN` and an exact matching or derived RP hostname. Require user
+  verification in both ceremony options and verification. Keep the non-secret
+  `trip_tracker.passkey_browser` preference for a single automatic attempt and preserve manual
+  login if storage is blocked or the prompt is canceled.
+- Bind two-minute challenges to their browser, account, origin, RP, purpose and, for changes,
+  the authenticated session and target. Consume via atomic DELETE RETURNING. Commit consumption
+  on rejection as well as success. Preserve signature, user handle and counter checks.
+- Enforce private sessions, CSRF and fresh proof for every passkey change or sign-out-all.
+  Accept the current password or a verified assertion from an existing passkey. Enrollment
+  verification must consume the approved registration challenge. Both restore routes require
+  the password specifically. Revoke existing sessions and challenges on restore.
+- Share expiring failure counts across workers. Serialize checks and updates per client,
+  including first attempts. Count password, passkey and failed confirmation attempts and
+  audit lockout rejections. Keep method and account for successes. Omit failed credentials,
+  lengths and return queries. Preserve older audit rows and JSON Lines compatibility.
+- Test with `pytest` and `node --test tests/passkey-login.test.cjs`. Include database-backed
+  session, passkey, backup, nginx and OwnTracks isolation coverage in authentication changes.
 
 ---
 
@@ -768,15 +719,15 @@ Diagnostics exposes full app data backup and restore through:
 These routes are sensitive because backups contain location history and restore replaces current
 app rows. Keep them behind configured web login, keep `Cache-Control: no-store` on backup
 downloads, validate retained automatic-backup filenames before reading files, validate the uploaded
-backup before deleting current rows, and require the typed confirmation value `RESTORE` for upload
-and automatic-backup restore forms. Keep the manual full-backup download copy and button with the
+backup before deleting current rows, and require private-session CSRF, the current password and typed
+`RESTORE` confirmation for uploads and automatic backups. Keep the manual full-backup download copy and button with the
 lower upload-restore controls rather than in the card header. Automatic backups run once at app
 startup and then every 6 hours when `AUTOMATIC_BACKUPS_ENABLED=true`, are stored in
 `AUTOMATIC_BACKUP_DIR` on the dedicated `HOST_BACKUP_DIR` bind mount, and retain the newest 4
 recent backups plus one daily backup for each of the prior 2 days. Storage failures, including
 stale file handles, retry every `AUTOMATIC_BACKUP_RETRY_SECONDS` until successful before the
 6-hour schedule resumes. Startup-created automatic backups use the startup filename prefix and
-Diagnostics labels them as Startup. The backup format is gzip-compressed JSON of all SQLAlchemy app
+Diagnostics labels them as Startup. The backup format is gzip-compressed JSON of durable SQLAlchemy app
 tables plus an OwnTracks waypoint export; it is not a raw PostgreSQL cluster, Docker volume, role,
 password, or host-log backup. Keep retained automatic-backup rows single-line friendly by
 truncating long filenames visually and avoiding a visible confirmation label in each row; the typed

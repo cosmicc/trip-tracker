@@ -116,31 +116,30 @@ def _utc_timestamp(value: datetime) -> str:
 def _build_common_login_payload(
     *,
     request: Request,
-    username: str,
     next_url: str,
     settings: Settings,
 ) -> dict[str, Any]:
     """Return bounded request metadata shared by successful and failed login audit records."""
 
     occurred_at_utc = datetime.now(UTC)
-    cleaned_username = _bounded_text(username, max_length=MAX_USERNAME_LOG_LENGTH)
+    client_ip = _bounded_text(login_client_key(request, settings))
+    verified_ip = (
+        client_ip if settings.web_trusted_proxy_cidrs and client_ip != "unverified" else ""
+    )
     return {
         "occurred_at_utc": _utc_timestamp(occurred_at_utc),
         "occurred_at_local": datetime_to_local(occurred_at_utc).isoformat(timespec="seconds"),
-        "client_ip": _bounded_text(login_client_key(request, settings)),
+        "client_ip": client_ip,
         "direct_client_ip": _direct_client_ip(request),
-        "cf_connecting_ip": _request_header(request, "cf-connecting-ip"),
-        "x_real_ip": _request_header(request, "x-real-ip"),
-        "x_forwarded_for": _request_header(request, "x-forwarded-for"),
+        "cf_connecting_ip": verified_ip,
+        "x_real_ip": verified_ip,
+        "x_forwarded_for": verified_ip,
         "forwarded_proto": _request_header(request, "x-forwarded-proto"),
         "host": _request_header(request, "host"),
         "user_agent": _request_header(request, "user-agent"),
         "method": _bounded_text(request.method, max_length=24),
         "path": _bounded_text(request.url.path),
-        "next_url": _bounded_text(next_url),
-        "username": cleaned_username,
-        "username_length": len(username),
-        "username_truncated": len(str(username or "")) > MAX_USERNAME_LOG_LENGTH,
+        "next_url": _bounded_text(next_url.partition("?")[0]),
     }
 
 
@@ -175,8 +174,6 @@ def _client_ip_from_payload(payload: dict[str, Any], settings: Settings | None) 
 def _build_login_failure_payload(
     *,
     request: Request,
-    username: str,
-    password_length: int,
     reason: str,
     failed_count: int,
     max_attempts: int,
@@ -189,12 +186,10 @@ def _build_login_failure_payload(
         "event": "web_login_failed",
         **_build_common_login_payload(
             request=request,
-            username=username,
             next_url=next_url,
             settings=settings,
         ),
         "reason": _bounded_text(reason, max_length=64),
-        "password_length": password_length,
         "failed_count": failed_count,
         "max_attempts": max_attempts,
         "lockout_applied": lockout_applied,
@@ -206,8 +201,6 @@ def record_web_login_failure(
     *,
     db: Session,
     request: Request,
-    username: str,
-    password: str,
     reason: str,
     failed_count: int,
     max_attempts: int,
@@ -216,13 +209,11 @@ def record_web_login_failure(
     next_url: str,
     settings: Settings | None = None,
 ) -> None:
-    """Store and emit a structured failed-login audit without the password value."""
+    """Store and emit a structured failed-login audit without submitted credentials or lengths."""
 
     active_settings = settings or get_settings()
     payload = _build_login_failure_payload(
         request=request,
-        username=username,
-        password_length=len(password),
         reason=reason,
         failed_count=failed_count,
         max_attempts=max_attempts,
@@ -250,10 +241,12 @@ def _build_login_success_payload(
         "event": "web_login_succeeded",
         **_build_common_login_payload(
             request=request,
-            username=username,
             next_url=next_url,
             settings=settings,
         ),
+        "username": _bounded_text(username, max_length=MAX_USERNAME_LOG_LENGTH),
+        "username_length": len(username),
+        "username_truncated": len(username) > MAX_USERNAME_LOG_LENGTH,
         "account": _bounded_text(account, max_length=MAX_USERNAME_LOG_LENGTH),
         "authentication_method": _bounded_text(authentication_method, max_length=32),
     }

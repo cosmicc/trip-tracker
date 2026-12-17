@@ -109,11 +109,14 @@ Important values:
 
 ```env
 HTTP_PORT=80
+WEB_TRUSTED_PROXY_CIDRS=
 WEB_ALLOWED_CIDRS=
 SECRET_KEY=<generated-session-secret>
 WEB_LOGIN_USERNAME=admin
 WEB_LOGIN_PASSWORD=<generated-web-password>
 WEB_SESSION_COOKIE_SECURE=true
+WEB_SESSION_IDLE_SECONDS=86400
+WEB_SESSION_MAX_SECONDS=1209600
 WEB_LOGIN_MAX_ATTEMPTS=5
 WEB_LOGIN_LOCKOUT_SECONDS=300
 PASSKEY_RP_NAME=Trip Tracker
@@ -167,14 +170,11 @@ CLOUDFLARED_METRICS=
 CLOUDFLARED_TRANSPORT_PROTOCOL=auto
 ```
 
-Production starts fail closed when `SECRET_KEY` is still `change-me`, when one web login field is
-blank, when both web login fields are missing, when `WEB_API_KEY` is missing, or when
-`OWNTRACKS_ENCRYPTION_KEY` plus OwnTracks Basic Auth credentials are missing. Docker publishes the web service
-only on `127.0.0.1`, so public access should come through the bundled Cloudflare Tunnel service.
-Passkeys are optional. Create them from Diagnostics after username/password login. In normal
-Cloudflare Tunnel Docker use, the web service forwards the public HTTPS origin for WebAuthn. If your proxy
-does not, set `PASSKEY_ORIGIN=https://your-host.example.com` and
-`PASSKEY_RP_ID=your-host.example.com`.
+Production requires `SECRET_KEY`, both web credentials, `WEB_API_KEY`, the OwnTracks encryption
+key and both OwnTracks Basic Auth credentials. Missing required values or a signing key still set
+to `change-me` stop startup. Keep Compose on its loopback binding and use the public HTTPS URL
+through Cloudflare Tunnel. Review [Browser login and upgrade](#browser-login-and-upgrade) before
+deploying.
 
 The generated `OWNTRACKS_USERNAME`, `OWNTRACKS_PASSWORD`, and `OWNTRACKS_ENCRYPTION_KEY` are what
 you enter in OwnTracks HTTP mode. Do not reuse `OWNTRACKS_ENCRYPTION_KEY` as `WEB_API_KEY`; the
@@ -200,30 +200,102 @@ The web service serves custom styled error pages for 400, 401, 403, 404, 405, 40
 App-generated JSON API errors are not globally intercepted, so API clients such as OwnTracks can
 still receive machine-readable responses from the app.
 
-You can restrict browser UI pages to specific IP blocks while keeping OwnTracks ingestion open.
+## Browser login and upgrade
 
-Set `WEB_ALLOWED_CIDRS` to comma-separated CIDR blocks:
+1. Keep a private backup and verify access to the deployment settings and current web password.
+   Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
+   [1.5.4 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   and restrict direct access to both services to trusted workloads.
+2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
+   existing installation, generate a replacement in a password manager without regenerating
+   the entire environment. A key shorter than 32 characters, with fewer than 8 distinct
+   characters, or equal to `WEB_LOGIN_PASSWORD` disables production browser login. An example
+   web password also disables login. These additional checks leave OwnTracks ingestion running.
+3. Use HTTPS at the browser and preserve the public Host including any non-default port. Browser
+   sign-in requests must come from that same origin. Production always sets secure cookies,
+   even if an older environment sets `WEB_SESSION_COOKIE_SECURE=false`. Set the optional
+   passkey origin and review [visitor filtering](#trusted-tunnel-peers-and-visitor-filtering)
+   before updating, particularly if you already use `WEB_ALLOWED_CIDRS` or automatic blocking.
+4. Recreate both services with the new settings. The normal startup migration adds server-side
+   sessions, challenges and login throttles. Existing browser sessions expire on upgrade.
+   Sign in at the public URL, verify logout, check Device Sign-In if enabled, and confirm
+   recent OwnTracks events still arrive. Keep the existing OwnTracks credentials, encryption
+   key and device URL. No Cloudflare Access changes are required.
+
+### Sessions, passkeys and recovery
+
+Normal sessions expire after 24 hours idle (`WEB_SESSION_IDLE_SECONDS=86400`) or 14 days total
+(`WEB_SESSION_MAX_SECONDS=1209600`). Set the idle limit between 60 and 2,592,000 seconds
+and the maximum between 900 and 2,592,000 seconds. Invalid limits disable browser access
+while keeping ingestion available. Logout revokes the server session. Changing the configured
+username, password or signing key invalidates existing sessions. Select **This is a public
+device** for password-only sign-in with a 15-minute idle timeout. Logout and timeout request
+browser site-data cleanup. This mode disables passkey management, signing out all devices and
+restores.
+
+For Device Sign-In, set `PASSKEY_ORIGIN=https://trips.example.com` using your exact public
+origin, including a non-default port if needed, without a path. With this setting blank,
+production supports password sign-in only. Leave `PASSKEY_RP_ID` blank to derive it from the
+origin hostname, or set it to that exact hostname without a port. `PASSKEY_RP_NAME` is the
+prompt label. Existing passkeys must belong to the configured username and work for this
+hostname. The authenticator must verify you, for example with a PIN or biometric.
+
+Use Diagnostics on a trusted device. Confirm each passkey addition or removal and **Sign out
+of all devices** with the current password or a fresh verification using an existing passkey.
+Use the password for the first enrollment. A recognized browser can prompt once automatically
+at sign-in. Canceling still leaves password sign-in available. [Restoring a backup](#backups)
+requires the password and typed confirmation.
+
+If a passkey is unavailable, sign in with the password. For a lost password, replace
+`WEB_LOGIN_PASSWORD` in your deployment settings, redeploy the app and review registered
+keys. A password change alone does not revoke a passkey. Remove lost keys in Diagnostics.
+Before rolling back to older cookie handling or restoring a database snapshot, rotate
+`SECRET_KEY` to a fresh value and keep it out of old configuration restores so previously
+revoked cookies cannot become valid again.
+
+### Trusted tunnel peers and visitor filtering
+
+**Default, `WEB_TRUSTED_PROXY_CIDRS` blank.** Password and configured passkey login remain
+available. nginx ignores forwarded visitor addresses. Diagnostics cannot attribute these
+requests to a verified IP, `WEB_ALLOWED_CIDRS` is inactive and automatic Cloudflare blocking
+is disabled. Repeated failures trigger per-browser backoff. A new browser or cleared cookies
+can reset that protection. An overall nginx request limit still applies.
+
+**To enable verified visitor IPs**, identify every immediate connector address nginx actually
+sees. Compare the peer in nginx access logs for your own browser request with the isolated
+Docker network configuration. Compose may show the host bridge gateway. Swarm uses two
+connectors whose addresses can change on redeployment. Only trust an address if every sender
+behind it is a trusted connector that overwrites `CF-Connecting-IP`. Keep the setting blank
+if other workloads can appear under that address. Avoid shared subnets and public edge lists.
+
+Set `WEB_TRUSTED_PROXY_CIDRS` identically for `ttnginx` and `ttapp` using specific IPs or
+narrow CIDRs. Optionally set `WEB_ALLOWED_CIDRS` on nginx to the **visitor** IPs or networks
+allowed to reach the browser interface. These documentation addresses must be replaced.
 
 ```env
-WEB_ALLOWED_CIDRS=192.168.1.0/24,10.8.0.0/24,203.0.113.44/32
+WEB_TRUSTED_PROXY_CIDRS=192.0.2.10/32,192.0.2.11/32
+WEB_ALLOWED_CIDRS=203.0.113.0/24
 ```
 
-With this set:
+With trusted peers configured, nginx requires a listed peer and a single valid
+`CF-Connecting-IP`. A blank visitor list allows all visitors through those peers. Invalid
+CIDR settings in this mode deny browser access and log a warning. Direct browser requests
+to nginx also fail without a verified address. Before relying on filtering, check an allowed
+and a denied browser network and compare your successful login IP in Diagnostics. These
+controls leave the four OwnTracks POST paths and their retry responses unchanged.
 
-- OwnTracks ingestion endpoints remain reachable from any IP so OwnTracks can keep sending data.
-- `/`, `/trips`, `/waypoints`, `/diagnostics`, `/static/`, and other web UI paths require a matching
-  client IP.
+The optional [Cloudflare IP Access rules](https://developers.cloudflare.com/waf/tools/ip-access-rules/)
+created by this app apply to the zone. A blocked address can also lose OwnTracks access.
+Leave `CLOUDFLARE_IP_BLOCKING_ENABLED=false` if phones can share a browser IP that might be
+blocked. Existing rules remain active until removed. A failed security confirmation or
+a locked-out retry does not create a block.
 
-Leave `WEB_ALLOWED_CIDRS` blank to keep the current behavior and allow all clients to access the
-web UI.
-
-If this stack is behind another reverse proxy, the web service will usually see that proxy's IP address
-instead of the original client IP. In that setup, enforce IP restrictions at the outer proxy or
-include the proxy's address in `WEB_ALLOWED_CIDRS`.
-
-For web-login audit records, temporary lockouts, and automatic Cloudflare blocks, the web service passes
-Cloudflare's `CF-Connecting-IP` header through to the app when present. The app uses that IP,
-otherwise it falls back to the direct loopback/tunnel client.
+`WEB_LOGIN_MAX_ATTEMPTS` and `WEB_LOGIN_LOCKOUT_SECONDS` default to five failed attempts and
+a five-minute lockout. With verified addresses, password and passkey checks share a visitor
+budget. nginx limits authentication traffic to 20 requests per second overall with a burst
+of 40, plus 2 per second per verified address with a burst of 12. It caps password login
+bodies at 16 KiB and passkey and session management requests at 64 KiB. The larger backup
+upload allowance remains separate.
 
 ## Start The Stack
 
@@ -246,10 +318,10 @@ Expected result:
 - `ttnginx` running.
 - `cloudflared` running.
 
-Open the app:
+Open the public HTTPS address in your browser, replacing the example hostname with yours.
 
 ```text
-http://your-server/
+https://trips.example.com/
 ```
 
 The app container runs database migrations automatically on startup.
@@ -280,14 +352,15 @@ docker-compose.yml
 6. Import or enter the environment variables from `.env.docker.example`.
 7. Change these required secret values before deploying:
    - `SECRET_KEY`
+   - `WEB_LOGIN_PASSWORD` for the configured `WEB_LOGIN_USERNAME`
    - `WEB_API_KEY`
    - `DATABASE_URL`
    - `OWNTRACKS_PASSWORD`
    - `OWNTRACKS_ENCRYPTION_KEY`
    - `CLOUDFLARED_TUNNEL_TOKEN`
    - `POSTGRES_PASSWORD` when using the default bundled PostgreSQL profile
-8. Optional: set `WEB_ALLOWED_CIDRS` to restrict web UI access while keeping OwnTracks ingestion
-   open.
+8. Review [browser login](#browser-login-and-upgrade), including optional passkeys and verified
+   visitor IP filtering.
 9. Deploy the stack.
 
 If you change `POSTGRES_PASSWORD`, make sure `DATABASE_URL` uses the same password:
@@ -339,12 +412,37 @@ Swarm does not build images during `docker stack deploy`, does not support Compo
 does not preserve the normal Compose loopback-only nginx port binding. The Swarm stack therefore
 uses image tags and overlay networking. The `Build and publish Swarm images` GitHub workflow
 publishes the app and nginx images to GHCR with the package version, `latest`, and an immutable
-commit-SHA tag. For v1.5.3, use:
+commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both image variables
+in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.3
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.3
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
 ```
+
+When upgrading from 1.5.3, refresh [docker-stack.yml](docker-stack.yml) from the 1.5.4 release.
+Keep the existing stack name, PostgreSQL configuration, mounts, OwnTracks settings and tunnel.
+If your stack is customized, merge these entries into the existing service environment mappings.
+Portainer variables only reach a container when the stack file passes them through.
+
+```yaml
+services:
+  ttapp:
+    environment:
+      WEB_SESSION_COOKIE_SECURE: "${WEB_SESSION_COOKIE_SECURE:-true}"
+      WEB_SESSION_IDLE_SECONDS: "${WEB_SESSION_IDLE_SECONDS:-86400}"
+      WEB_SESSION_MAX_SECONDS: "${WEB_SESSION_MAX_SECONDS:-1209600}"
+      WEB_TRUSTED_PROXY_CIDRS: "${WEB_TRUSTED_PROXY_CIDRS:-}"
+  ttnginx:
+    environment:
+      WEB_TRUSTED_PROXY_CIDRS: "${WEB_TRUSTED_PROXY_CIDRS:-}"
+```
+
+These mappings have defaults. Set `PASSKEY_ORIGIN` for Device Sign-In. Check
+[trusted peers](#trusted-tunnel-peers-and-visitor-filtering) **before** updating if you use
+visitor filtering or automatic blocks. The single app and nginx tasks use stop-first updates,
+so allow for a short interruption. After redeploying, verify both images, sign in again
+and check that recent OwnTracks events arrive.
 
 If the GHCR packages are private, configure GHCR registry credentials in Portainer or authenticate
 the Swarm deployment with a GitHub token that can read packages.
@@ -356,8 +454,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.3
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.3
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -365,8 +463,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.3
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.3
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.4
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.4
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```
@@ -405,10 +503,10 @@ Ensure both host directories are writable by the configured container identity. 
 [UPGRADE-1.5.md](UPGRADE-1.5.md) when moving an existing shared-storage layout; the app does not
 move host files automatically.
 
-The diagnostics page is available at:
+Open Diagnostics at your public HTTPS address.
 
 ```text
-http://your-server/diagnostics
+https://trips.example.com/diagnostics
 ```
 
 It shows app status, recent database records, and database-backed web-login audits.
@@ -521,8 +619,8 @@ Then set the Cloudflare Tunnel service URL to:
 http://127.0.0.1:2082
 ```
 
-The web service passes Cloudflare's `CF-Connecting-IP` to the app for login audit records, lockouts, and
-automatic Cloudflare blocks. If that header is not present, the app uses the direct tunnel client.
+Configure [trusted tunnel peers](#trusted-tunnel-peers-and-visitor-filtering) separately if you
+need verified visitor IPs for login audits, filtering or automatic blocking.
 
 Then set:
 
@@ -558,9 +656,13 @@ OWNTRACKS_PURGE_ENABLED=true
 OWNTRACKS_LOCATION_RETENTION_DAYS=90
 OWNTRACKS_WAYPOINT_DWELL_MINUTES=5
 OWNTRACKS_TRAVEL_DISTANCE_M=50.0
+WEB_TRUSTED_PROXY_CIDRS=
+WEB_ALLOWED_CIDRS=
 WEB_LOGIN_USERNAME=admin
-WEB_LOGIN_PASSWORD=change-web-login-password
+WEB_LOGIN_PASSWORD=<generated-web-password>
 WEB_SESSION_COOKIE_SECURE=true
+WEB_SESSION_IDLE_SECONDS=86400
+WEB_SESSION_MAX_SECONDS=1209600
 WEB_LOGIN_MAX_ATTEMPTS=5
 WEB_LOGIN_LOCKOUT_SECONDS=300
 PASSKEY_RP_NAME=Trip Tracker
@@ -599,29 +701,19 @@ MAX_BACKUP_RESTORE_BYTES=262144000
 When `OWNTRACKS_SYNC_WAYPOINTS=true`, published OwnTracks waypoint payloads create or update app
 waypoints. Location `inregions` values are only used to match already-saved waypoints; they do not
 create new waypoints.
-The web login protects rendered browser pages only. Public unauthenticated browser paths are
-limited to `/login`, passkey login challenge/verify endpoints, root icon and manifest files, the
-service worker, and `/static/` assets needed to render those pages. Non-OwnTracks `/api/` routes
-use `WEB_API_KEY` instead of the web login, while the public web service exposes only the OwnTracks ingestion
-endpoints so OwnTracks can continue to use its existing API authentication. Set
-`WEB_SESSION_COOKIE_SECURE=false` only when testing over plain HTTP. The login page does not reveal
-the app name before authentication and temporarily locks out repeated failed attempts. Successful
-logins, failed login attempts, and lockout rejections are stored as structured PostgreSQL audit
-rows. The submitted password value is never stored; failed-login entries record only its length.
-Diagnostics resolves successful-login and failed-login rows from trusted forwarded metadata, so the
-failed-login block button targets the real browser IP.
-Diagnostics has a Configure Passkey card for the single configured web-login user. After creating a
-passkey, the login page shows Device Sign-In. Failed passkey assertions are logged and counted
-through the same lockout and Cloudflare auto-block path as failed password logins.
-Selecting `This is a public device` disables Device Sign-In and applies a 15-minute inactivity
-timeout. Timeout or logout clears the signed session cookie, browser cache, service worker, and
-site storage for that public-device session.
+
+See [Browser login and upgrade](#browser-login-and-upgrade) for session and passkey settings.
+Diagnostics shows successful logins, failures and temporary lockouts from PostgreSQL audit
+records. New failures omit the submitted username and password length. Historical audit
+records remain readable. Raw submitted passwords are never stored.
+
 When `CLOUDFLARE_IP_BLOCKING_ENABLED=true`, Diagnostics can create and remove app-managed
 Cloudflare zone IP Access Rule blocks using `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID`.
 `CLOUDFLARE_API_TOKEN` must be a Cloudflare API token with `Account Firewall Access Rules Write`
 access for the configured zone; do not use `CLOUDFLARED_TUNNEL_TOKEN` or a Global API Key in that
 field.
-The app automatically blocks a client IP after `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`
+Automatic blocking requires trusted tunnel peers and a verified visitor IP. When enabled,
+the app blocks that IP after `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`
 consecutive failed web-login attempts. A successful login from that IP resets the consecutive
 failure count. The Cloudflare blocked-IP card can also send a manually entered valid IP address
 with a required reason, then shows the reason with an Auto or Manual source pill in the app-managed
@@ -693,15 +785,15 @@ Expected response:
 []
 ```
 
-View the newest stored point on Diagnostics:
+Sign in through the public HTTPS address to view the newest stored point in Diagnostics.
 
 ```text
-http://127.0.0.1:${HTTP_PORT:-80}/diagnostics
+https://trips.example.com/diagnostics
 ```
 
 ## Configure Waypoints And Reports
 
-1. Open `http://your-server/`.
+1. Open your public HTTPS address and sign in.
 2. Add work waypoints in OwnTracks and publish them to the server.
 3. Go to `Waypoints` to review saved waypoints or export an OwnTracks waypoint backup.
 4. Configure OwnTracks to send waypoint transition events and normal location updates.
@@ -865,21 +957,23 @@ PostgreSQL deployments should back up and maintain the database on the central d
 
 ## Backups
 
-The Diagnostics page includes authenticated full app data backup and restore controls. Use
-`Download Full Backup` before updates or database work. The downloaded `.json.gz` file contains all
-Trip Tracker app tables plus an OwnTracks waypoint export. To restore it, open Diagnostics,
-upload the file, and type `RESTORE`; the app validates the backup before replacing current app
-table rows in one transaction. Backup files contain sensitive location history and should be stored
-securely.
+Use **Download Full Backup** in Diagnostics before updates or database work. The `.json.gz`
+includes app data, registered passkey records and an OwnTracks waypoint export. It excludes
+browser sessions, WebAuthn challenges and login throttles. Store it privately and restore
+only trusted files.
+
+To restore an upload or retained backup, use a trusted session, enter the current web password
+and type `RESTORE`. The app validates the backup and replaces app data in one transaction.
+This invalidates previous browser sessions and challenges. Review the restored passkeys since
+an older backup may include a key you removed later.
 
 The app also creates one automatic startup full-data backup and then 6-hour full-data backups by
 default. In Docker they are stored under `/data/backups`, backed by the dedicated
 `HOST_BACKUP_DIR` on the host, unless `AUTOMATIC_BACKUP_DIR` is set to another private path.
 Storage failures, including stale file handles, pause backup creation and retry every
 `AUTOMATIC_BACKUP_RETRY_SECONDS` until a backup succeeds. Diagnostics labels startup
-backups, lists retained automatic backups, and can restore a selected file after you type
-`RESTORE`. Retention keeps the newest 4 recent automatic backups plus one daily backup for each of
-the prior 2 days.
+backups and lists retained files for download or restore. Retention keeps the newest four
+automatic backups plus one daily backup for each of the prior two days.
 
 Back up the bundled PostgreSQL container:
 
@@ -912,7 +1006,8 @@ Check app startup and migration logs:
 docker compose logs ttapp
 ```
 
-Validate the web service proxy:
+Validate the Compose web service proxy. With trusted tunnel peers configured, a direct
+loopback request to `/` should return `403`. Use the public HTTPS URL for browser sign-in.
 
 ```bash
 curl -i "http://127.0.0.1:${HTTP_PORT:-80}/"
@@ -939,9 +1034,11 @@ Then restart:
 docker compose up -d
 ```
 
-If the web UI returns `403 Forbidden`, your client IP does not match `WEB_ALLOWED_CIDRS`.
-OwnTracks ingestion endpoints should still be reachable; other public `/api/` routes are
-intentionally blocked by the web service.
+If browser requests return `403 Forbidden`, check the public HTTPS origin and Host, the
+[trusted connector and visitor lists](#trusted-tunnel-peers-and-visitor-filtering), and nginx
+startup warnings. Recheck connector addresses after redeployment. If browser login is disabled,
+check production credentials and the [signing key requirements](#browser-login-and-upgrade).
+OwnTracks ingestion should remain reachable. Other public API routes are intentionally blocked.
 
 If app logs show `Could not parse SQLAlchemy URL from given URL string`, the `DATABASE_URL` value
 is malformed. Check that it uses the SQLAlchemy PostgreSQL form and that the password is

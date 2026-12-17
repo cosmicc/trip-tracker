@@ -216,6 +216,17 @@ def downgrade() -> None:
 - Stores structured successful and failed web-login audit payloads in PostgreSQL
 - Uses a stable 64-character entry ID for Diagnostics hide actions and JSON Lines export
 
+**Browser security state** (revision `20261217_0023`)
+- `web_sessions` stores token digests, account binding, public mode, idle and absolute deadlines.
+  `webauthn_challenges` holds single-use ceremony state. `web_login_throttles` shares expiring
+  counters across workers. Keep expiry indexes and the PostgreSQL transaction locks.
+- Exclude these three tables from portable backups. Keep `passkey_credentials` in backups.
+  Clear sessions and challenges inside the restore transaction and keep current throttles.
+  Only a password-confirmed operator may replace credentials and receive a fresh session.
+- Test upgrade, downgrade and re-upgrade against a disposable PostgreSQL database. Verify
+  passkeys and OwnTracks rows survive and transient state starts empty. Rotate `SECRET_KEY`
+  before rolling back to any image accepting legacy cookies.
+
 ---
 
 ## Schema Inspection

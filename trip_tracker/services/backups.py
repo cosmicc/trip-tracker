@@ -19,7 +19,7 @@ from sqlalchemy.sql.schema import Column, Table
 from sqlalchemy.sql.sqltypes import Date, DateTime, Numeric
 
 from trip_tracker import database
-from trip_tracker.models import Base, Site
+from trip_tracker.models import Base, Site, WebAuthnChallenge, WebLoginThrottle, WebSession
 from trip_tracker.services.report_status import lock_report_writes
 from trip_tracker.services.timezone import datetime_to_local
 from trip_tracker.services.waypoints import owntracks_waypoints_export
@@ -34,7 +34,11 @@ LEGACY_BACKUP_FORMATS = frozenset({"mileage_logger.full_backup"})
 BACKUP_VERSION = 1
 BACKUP_MEDIA_TYPE = "application/gzip"
 BACKUP_UPLOAD_MAX_BYTES = 250 * 1024 * 1024
-BACKUP_TABLES = tuple(Base.metadata.sorted_tables)
+# Portable backups must never reissue a login or revive a consumed challenge.
+_TRANSIENT_TABLES = {WebSession.__table__, WebAuthnChallenge.__table__, WebLoginThrottle.__table__}
+BACKUP_TABLES = tuple(
+    table for table in Base.metadata.sorted_tables if table not in _TRANSIENT_TABLES
+)
 BACKUP_TABLE_NAMES = tuple(table.name for table in BACKUP_TABLES)
 AUTOMATIC_BACKUP_FILENAME_PREFIX = "trip-tracker-auto-backup-"
 AUTOMATIC_BACKUP_STARTUP_FILENAME_PREFIX = "trip-tracker-auto-backup-startup-"
@@ -349,6 +353,9 @@ def restore_full_backup(db: Session, content: bytes) -> RestoreSummary:
         try:
             lock_report_writes(db)
             _lock_postgresql_tables(db)
+            # A restore may replace enrolled keys. Invalidate active browser authority.
+            db.execute(WebSession.__table__.delete())
+            db.execute(WebAuthnChallenge.__table__.delete())
             for table in reversed(BACKUP_TABLES):
                 db.execute(table.delete().execution_options(synchronize_session=False))
             for table in BACKUP_TABLES:

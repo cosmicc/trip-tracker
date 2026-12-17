@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block content %}
 {% include "_limp_mode_panel.html" %}
-<script>
+<script{% if request is defined and request.state.csp_nonce %} nonce="{{ request.state.csp_nonce }}"{% endif %}>
   window.setTimeout(() => {
     window.location.replace("/");
   }, 30000);

@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.4 - 12.17.2026
+
+### Added
+- Added server-side browser sessions, shared login throttles, single-use passkey challenges and
+  a Diagnostics action to sign out all devices. Migration `20261217_0023` adds three temporary
+  authentication tables. Existing browsers must sign in again.
+- Added browser request limits, origin and CSRF checks, security headers and regression tests
+  for all four OwnTracks upload paths.
+
+### Changed
+- Updated the application and both Swarm image references to 1.5.4. Deploy both services together.
+- Private sessions default to 24 hours idle and 14 days maximum. Public sessions retain a
+  15-minute idle limit and cannot manage credentials, sign out all devices or restore backups.
+- Passkey changes require the current password or an existing verified passkey. Restores
+  require the password and typed confirmation, retain backed-up passkeys and revoke old sessions.
+- Production requires secure cookies and an explicit HTTPS origin for passkeys. The RP hostname
+  defaults to the configured origin host. New failure audits omit credentials and their lengths.
+
+### Fixed
+- Logout now revokes copied cookies. Passkey verification rejects reused, expired, unverified
+  and mismatched responses. Redirects stay on supported local pages.
+- Compare Unicode credentials correctly and bound browser submissions before parsing.
+- Apply visitor filtering only through trusted tunnel peers. With `WEB_TRUSTED_PROXY_CIDRS`
+  blank, login remains available with IP filtering and automatic blocking disabled. Deploy
+  matching app and nginx images following the [upgrade guide](INSTALL.md#browser-login-and-upgrade).
+
 ## 1.5.3 - 11.01.2026
 
 ### Added

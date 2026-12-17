@@ -18,7 +18,7 @@ from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from trip_tracker import __version__ as APP_VERSION
-from trip_tracker.config import get_settings
+from trip_tracker.config import Settings, get_settings
 from trip_tracker.database import get_db
 from trip_tracker.models import (
     AUTOMATIC_TRIP_PROCESSING_CHECKPOINT,
@@ -34,8 +34,10 @@ from trip_tracker.models import (
     Site,
     Trip,
     TripProcessingCheckpoint,
+    WebLoginThrottle,
 )
 from trip_tracker.services.app_health import (
+    active_login_lockout_count,
     build_app_health_snapshot,
     measure_database_latency_ms,
 )
@@ -97,11 +99,14 @@ from trip_tracker.services.owntracks_rollups import (
 from trip_tracker.services.passkeys import (
     PasskeyCeremonyError,
     begin_passkey_authentication,
+    begin_passkey_confirmation,
     begin_passkey_registration,
     finish_passkey_authentication,
+    finish_passkey_confirmation,
     finish_passkey_registration,
     list_passkeys,
     passkey_login_available,
+    passkeys_enabled,
 )
 from trip_tracker.services.pdf import (
     calculate_reimbursement,
@@ -131,20 +136,19 @@ from trip_tracker.web.auth import (
     PUBLIC_DEVICE_IDLE_TIMEOUT_SECONDS,
     add_public_device_clear_site_data,
     authenticate_web_credentials,
-    clear_login_failures,
-    clear_request_authentication,
+    credential_csrf_token,
     login_client_key,
     login_failure_state,
-    login_is_locked,
     login_lockout_remaining_seconds,
     mark_request_authenticated,
     record_login_failure,
-    record_public_device_activity,
     request_is_authenticated,
     request_is_public_device,
-    valid_next_path,
+    require_credential_session,
+    revoke_session,
     web_login_enabled,
 )
+from trip_tracker.web.security import credential_json_object, valid_next_path
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -1327,42 +1331,75 @@ def _passkey_error_response(message: str, status_code: int) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
 
-def _record_failed_passkey_login(
+def _failed_authentication(
     db: Session,
     request: Request,
+    state: WebLoginThrottle | None,
     *,
     reason: str,
-    safe_next: str,
-    settings,
-    locked_out: bool = False,
+    settings: Settings,
+    safe_next: str = "/diagnostics",
 ) -> None:
-    """Record a failed passkey login through the standard audit and lockout path."""
-
-    if locked_out:
-        attempt_state = login_failure_state(request, settings)
-    else:
-        attempt_state = record_login_failure(request, settings)
-    lockout_remaining_seconds = login_lockout_remaining_seconds(attempt_state)
+    """Commit a rejected attempt together with any consumed passkey challenge."""
+    if not login_lockout_remaining_seconds(state):
+        state = record_login_failure(db, request, settings, state)
+    assert state is not None
+    remaining = login_lockout_remaining_seconds(state)
     record_web_login_failure(
         db=db,
         request=request,
-        username=settings.web_login_username,
-        password="",
         reason=reason,
-        failed_count=attempt_state.failed_count if attempt_state else 0,
+        failed_count=state.failed_count,
         max_attempts=settings.web_login_max_attempts,
-        lockout_applied=locked_out or lockout_remaining_seconds > 0,
-        lockout_remaining_seconds=lockout_remaining_seconds,
+        lockout_applied=remaining > 0,
+        lockout_remaining_seconds=remaining,
         next_url=safe_next,
         settings=settings,
     )
-    _maybe_auto_block_failed_login_ip(
-        db,
-        request,
-        attempt_state.failed_count if attempt_state else 0,
-        settings,
-    )
+    # Only an actual browser sign-in failure may create a zone-wide IP block.
+    # A mistaken security confirmation or a locked-out retry must stay local.
+    if reason in {"invalid_credentials", "invalid_passkey"}:
+        _maybe_auto_block_failed_login_ip(db, request, state.failed_count, settings)
     db.commit()
+
+
+def _confirm_credential_change(
+    db: Session,
+    request: Request,
+    *,
+    action: str,
+    csrf_token: str,
+    current_password: str = "",
+    assertion: dict | str | None = None,
+) -> None:
+    """Validate fresh proof for exactly one action, under the current session lock."""
+    settings = get_settings()
+    state = require_credential_session(db, request, settings, csrf_token)
+    if login_lockout_remaining_seconds(state):
+        _failed_authentication(db, request, state, reason="locked_out", settings=settings)
+        raise HTTPException(429, "Login is temporarily unavailable.")
+    confirmed = False
+    if action != "restore" and assertion and not current_password:
+        if isinstance(assertion, str):
+            try:
+                assertion = credential_json_object(assertion)
+            except (ValueError, RecursionError):
+                assertion = None
+        if isinstance(assertion, dict):
+            try:
+                finish_passkey_confirmation(db, request, assertion, settings, action=action)
+                confirmed = True
+            except PasskeyCeremonyError:
+                confirmed = False
+    elif isinstance(current_password, str) and not assertion:
+        confirmed = authenticate_web_credentials(
+            settings.web_login_username, current_password, settings
+        )
+    if not confirmed:
+        _failed_authentication(db, request, state, reason="confirmation_failed", settings=settings)
+        raise HTTPException(403, "Security confirmation failed.")
+    if state is not None:
+        db.delete(state)
 
 
 def _cloudflare_block_for_ip(db: Session, ip_address: str) -> CloudflareIPBlock | None:
@@ -1440,6 +1477,8 @@ def _maybe_auto_block_failed_login_ip(
 ) -> None:
     """Automatically block a login IP after the configured consecutive-failure threshold."""
 
+    if not settings.web_trusted_proxy_cidrs.strip():
+        return
     if failed_count < settings.cloudflare_auto_block_failed_login_attempts:
         return
     if not cloudflare_ip_blocking_configured(settings):
@@ -1624,20 +1663,20 @@ def login_page(
                 else ""
             ),
             "public_device": False,
-            "passkey_login_available": passkey_login_available(db),
+            "passkey_login_available": passkey_login_available(db, settings),
         },
     )
 
 
 @router.post("/passkeys/login/options")
-async def passkey_login_options(
+def passkey_login_options(
     request: Request,
+    payload: dict = Depends(_json_object_payload),
     db: Session = Depends(get_db),
 ) -> Response:
     """Return WebAuthn authentication options for the login page."""
 
     settings = get_settings()
-    payload = await _json_object_payload(request)
     safe_next = valid_next_path(str(payload.get("next_url") or "/"))
     if payload.get("public_device") is True:
         return _passkey_error_response(
@@ -1646,14 +1685,15 @@ async def passkey_login_options(
         )
     if not web_login_enabled(settings):
         return _passkey_error_response("Web login is not configured.", 404)
-    if login_is_locked(request, settings):
-        _record_failed_passkey_login(
+    state = login_failure_state(db, request, settings)
+    if login_lockout_remaining_seconds(state):
+        _failed_authentication(
             db,
             request,
+            state,
             reason="locked_out",
             safe_next=safe_next,
             settings=settings,
-            locked_out=True,
         )
         return _passkey_error_response("Login is temporarily unavailable.", 429)
     try:
@@ -1665,18 +1705,19 @@ async def passkey_login_options(
         )
     except PasskeyCeremonyError:
         return _passkey_error_response("Passkey login is not configured.", 404)
+    db.commit()
     return Response(content=options_json, media_type="application/json")
 
 
 @router.post("/passkeys/login/verify")
-async def passkey_login_verify(
+def passkey_login_verify(
     request: Request,
+    payload: dict = Depends(_json_object_payload),
     db: Session = Depends(get_db),
 ) -> JSONResponse:
     """Verify a browser passkey assertion and mark the web session authenticated."""
 
     settings = get_settings()
-    payload = await _json_object_payload(request)
     safe_next = valid_next_path(str(payload.get("next_url") or "/"))
     if payload.get("public_device") is True:
         return _passkey_error_response(
@@ -1685,27 +1726,28 @@ async def passkey_login_verify(
         )
     if not web_login_enabled(settings):
         return _passkey_error_response("Web login is not configured.", 404)
-    if login_is_locked(request, settings):
-        _record_failed_passkey_login(
+    state = login_failure_state(db, request, settings)
+    if login_lockout_remaining_seconds(state):
+        _failed_authentication(
             db,
             request,
+            state,
             reason="locked_out",
             safe_next=safe_next,
             settings=settings,
-            locked_out=True,
         )
         return _passkey_error_response("Login is temporarily unavailable.", 429)
     try:
-        passkey = finish_passkey_authentication(db, request, payload)
+        passkey = finish_passkey_authentication(db, request, payload, settings)
     except PasskeyCeremonyError:
-        _record_failed_passkey_login(
+        _failed_authentication(
             db,
             request,
+            state,
             reason="invalid_passkey",
             safe_next=safe_next,
             settings=settings,
         )
-        db.commit()
         logger.warning("Web passkey login failed")
         return _passkey_error_response("Device sign-in failed.", 401)
 
@@ -1718,8 +1760,9 @@ async def passkey_login_verify(
         next_url=safe_next,
         settings=settings,
     )
-    clear_login_failures(request, settings)
-    mark_request_authenticated(request, public_device=False)
+    if state is not None:
+        db.delete(state)
+    mark_request_authenticated(db, request, settings, public_device=False)
     db.commit()
     logger.info("Web passkey login succeeded passkey_id=%s", passkey.id)
     return JSONResponse({"redirect_url": safe_next})
@@ -1728,51 +1771,20 @@ async def passkey_login_verify(
 @router.post("/login")
 def login_form(
     request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
+    username: str = Form(default=""),
+    password: str = Form(default=""),
     next_url: str = Form(default="/"),
     public_device: bool = Form(default=False),
     db: Session = Depends(get_db),
 ) -> Response:
+    """Check both credentials against the same shared failure window as WebAuthn."""
     settings = get_settings()
     safe_next = valid_next_path(next_url)
     if not web_login_enabled(settings):
         return RedirectResponse(url=safe_next, status_code=303)
-    if login_is_locked(request, settings):
-        attempt_state = login_failure_state(request, settings)
-        lockout_remaining_seconds = login_lockout_remaining_seconds(attempt_state)
-        record_web_login_failure(
-            db=db,
-            request=request,
-            username=username,
-            password=password,
-            reason="locked_out",
-            failed_count=attempt_state.failed_count if attempt_state else 0,
-            max_attempts=settings.web_login_max_attempts,
-            lockout_applied=True,
-            lockout_remaining_seconds=lockout_remaining_seconds,
-            next_url=safe_next,
-            settings=settings,
-        )
-        _maybe_auto_block_failed_login_ip(
-            db,
-            request,
-            attempt_state.failed_count if attempt_state else 0,
-            settings,
-        )
-        db.commit()
-        logger.warning("Web login rejected reason=locked_out")
-        return templates.TemplateResponse(
-            request,
-            "login.html",
-            {
-                "next_url": safe_next,
-                "login_error": "Login is temporarily unavailable.",
-                "public_device": public_device,
-                "passkey_login_available": passkey_login_available(db),
-            },
-        )
-    if authenticate_web_credentials(username, password, settings):
+    state = login_failure_state(db, request, settings)
+    locked = login_lockout_remaining_seconds(state) > 0
+    if not locked and authenticate_web_credentials(username, password, settings):
         record_web_login_success(
             db=db,
             request=request,
@@ -1782,57 +1794,46 @@ def login_form(
             next_url=safe_next,
             settings=settings,
         )
-        clear_login_failures(request, settings)
-        mark_request_authenticated(request, public_device=public_device)
+        if state is not None:
+            db.delete(state)
+        mark_request_authenticated(db, request, settings, public_device=public_device)
         db.commit()
-        logger.info("Web login succeeded")
         return RedirectResponse(url=safe_next, status_code=303)
-
-    attempt_state = record_login_failure(request, settings)
-    lockout_remaining_seconds = login_lockout_remaining_seconds(attempt_state)
-    record_web_login_failure(
-        db=db,
-        request=request,
-        username=username,
-        password=password,
-        reason="invalid_credentials",
-        failed_count=attempt_state.failed_count,
-        max_attempts=settings.web_login_max_attempts,
-        lockout_applied=lockout_remaining_seconds > 0,
-        lockout_remaining_seconds=lockout_remaining_seconds,
-        next_url=safe_next,
+    _failed_authentication(
+        db,
+        request,
+        state,
+        reason="locked_out" if locked else "invalid_credentials",
+        safe_next=safe_next,
         settings=settings,
     )
-    _maybe_auto_block_failed_login_ip(db, request, attempt_state.failed_count, settings)
-    db.commit()
-    logger.warning("Web login failed")
     return templates.TemplateResponse(
         request,
         "login.html",
         {
             "next_url": safe_next,
-            "login_error": "Invalid username or password.",
+            "login_error": (
+                "Login is temporarily unavailable." if locked else "Invalid username or password."
+            ),
             "public_device": public_device,
-            "passkey_login_available": passkey_login_available(db),
+            "passkey_login_available": passkey_login_available(db, settings),
         },
     )
 
 
 @router.post("/logout")
-def logout_form(request: Request) -> RedirectResponse:
+def logout_form(request: Request, db: Session = Depends(get_db)) -> RedirectResponse:
+    """End the server session even if another browser still holds its cookie."""
     public_device = request_is_public_device(request)
-    clear_request_authentication(request)
+    revoke_session(db, request)
+    db.commit()
     response = RedirectResponse(url="/login", status_code=303)
-    if public_device:
-        return add_public_device_clear_site_data(response)
-    return response
+    return add_public_device_clear_site_data(response) if public_device else response
 
 
 @router.post("/session/activity", status_code=204)
-def public_device_activity(request: Request) -> Response:
-    """Refresh the authenticated public-device session after browser activity."""
-
-    record_public_device_activity(request)
+def public_device_activity() -> Response:
+    """The session middleware refreshes only a still-live public session."""
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
@@ -2379,6 +2380,7 @@ def diagnostics(
         database_latency_ms=database_stats.latency_ms,
         disk_usages=disk_usages,
         cloudflare_block_count=len(all_cloudflare_ip_blocks),
+        active_lockout_count=active_login_lockout_count(db),
     )
     cloudflare_ip_blocks, cloudflare_ip_blocks_page = _paginate_items(
         all_cloudflare_ip_blocks,
@@ -2444,9 +2446,11 @@ def diagnostics(
             "cloudflare_ip_blocks": cloudflare_ip_blocks,
             "cloudflare_ip_blocks_page": cloudflare_ip_blocks_page,
             "cloudflare_ip_blocking_configured": cloudflare_ip_blocking_configured(settings),
-            "passkeys": list_passkeys(db),
+            "passkeys": list_passkeys(db, settings),
+            "passkeys_enabled": passkeys_enabled(settings),
+            "csrf_token": credential_csrf_token(request, settings),
             "passkey_origin": settings.passkey_origin,
-            "passkey_rp_id": settings.passkey_rp_id,
+            "passkey_rp_id": settings.passkey_rp_id or urlsplit(settings.passkey_origin).hostname,
             "manual_odometer_result": _api_test_result(
                 odometer_test,
                 odometer_message,
@@ -2472,39 +2476,65 @@ def diagnostics(
     )
 
 
+@router.post("/diagnostics/passkeys/confirm/options")
+def diagnostics_passkey_confirmation_options(
+    request: Request,
+    payload: dict = Depends(_json_object_payload),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Start user verification for a single session-bound security change."""
+    settings = get_settings()
+    state = require_credential_session(db, request, settings, payload.get("csrf_token", ""))
+    if login_lockout_remaining_seconds(state):
+        return _passkey_error_response("Login is temporarily unavailable.", 429)
+    try:
+        options = begin_passkey_confirmation(db, request, settings, action=payload.get("action"))
+    except PasskeyCeremonyError:
+        return _passkey_error_response("Confirmation is unavailable.", 400)
+    db.commit()
+    return Response(content=options, media_type="application/json")
+
+
 @router.post("/diagnostics/passkeys/register/options")
 def diagnostics_passkey_registration_options(
     request: Request,
+    payload: dict = Depends(_json_object_payload),
     db: Session = Depends(get_db),
 ) -> Response:
-    """Return WebAuthn registration options for the authenticated Diagnostics page."""
-
-    _require_diagnostics_security_auth(request)
-    settings = get_settings()
+    """Require a fresh existing factor before issuing an enrollment challenge."""
+    _confirm_credential_change(
+        db,
+        request,
+        action="register",
+        csrf_token=payload.get("csrf_token", ""),
+        current_password=payload.get("current_password", ""),
+        assertion=payload.get("assertion"),
+    )
     try:
-        options_json = begin_passkey_registration(db, request, settings)
-    except PasskeyCeremonyError as exc:
-        return _passkey_error_response(str(exc), 400)
-    return Response(content=options_json, media_type="application/json")
+        options = begin_passkey_registration(db, request, get_settings())
+    except PasskeyCeremonyError:
+        db.commit()
+        return _passkey_error_response("Passkey registration is unavailable.", 400)
+    db.commit()
+    return Response(content=options, media_type="application/json")
 
 
 @router.post("/diagnostics/passkeys/register/verify")
-async def diagnostics_passkey_registration_verify(
+def diagnostics_passkey_registration_verify(
     request: Request,
+    payload: dict = Depends(_json_object_payload),
     db: Session = Depends(get_db),
 ) -> JSONResponse:
-    """Verify a WebAuthn registration response and store the new passkey."""
-
-    _require_diagnostics_security_auth(request)
+    """Consume the approved enrollment challenge once in the same trusted session."""
     settings = get_settings()
-    payload = await _json_object_payload(request)
+    require_credential_session(db, request, settings, payload.get("csrf_token", ""))
     try:
         passkey = finish_passkey_registration(db, request, payload, settings)
-    except PasskeyCeremonyError as exc:
-        db.rollback()
-        return _passkey_error_response(str(exc), 400)
+    except PasskeyCeremonyError:
+        db.commit()
+        return _passkey_error_response("Passkey registration failed.", 400)
     db.commit()
-    logger.warning("Registered web passkey passkey_id=%s username=%s", passkey.id, passkey.username)
+    logger.warning("Registered web passkey passkey_id=%s", passkey.id)
     return JSONResponse({"status": "created", "passkey_id": passkey.id})
 
 
@@ -2512,22 +2542,51 @@ async def diagnostics_passkey_registration_verify(
 def diagnostics_delete_passkey(
     request: Request,
     passkey_id: int,
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(default=""),
+    assertion: str = Form(default=""),
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
-    """Remove one configured passkey from Diagnostics."""
-
-    _require_diagnostics_security_auth(request)
-    passkey = db.get(PasskeyCredential, passkey_id)
-    if passkey is None:
-        raise HTTPException(status_code=404, detail="Passkey not found.")
-    logger.warning(
-        "Deleted web passkey passkey_id=%s username=%s",
-        passkey.id,
-        passkey.username,
+    """Remove only the selected key after fresh proof for this deletion."""
+    _confirm_credential_change(
+        db,
+        request,
+        action=f"delete:{passkey_id}",
+        csrf_token=csrf_token,
+        current_password=current_password,
+        assertion=assertion,
     )
+    passkey = db.get(PasskeyCredential, passkey_id) if 0 < passkey_id <= 2147483647 else None
+    if passkey is None or passkey.username != get_settings().web_login_username.strip():
+        db.commit()
+        raise HTTPException(status_code=404, detail="Passkey not found.")
     db.delete(passkey)
     db.commit()
+    logger.warning("Deleted web passkey passkey_id=%s", passkey_id)
     return RedirectResponse(url="/diagnostics#passkeys", status_code=303)
+
+
+@router.post("/diagnostics/sessions/revoke-all")
+def revoke_all_sessions(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(default=""),
+    assertion: str = Form(default=""),
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """Invalidate every active browser login and outstanding challenge."""
+    _confirm_credential_change(
+        db,
+        request,
+        action="sessions",
+        csrf_token=csrf_token,
+        current_password=current_password,
+        assertion=assertion,
+    )
+    revoke_session(db, request, all_devices=True)
+    db.commit()
+    logger.warning("Revoked all browser sessions")
+    return RedirectResponse(url="/login", status_code=303)
 
 
 @router.post("/diagnostics/login-failures/hide")
@@ -2696,10 +2755,12 @@ def download_full_backup(
 
 
 @router.post("/diagnostics/restore")
-async def restore_full_backup_form(
+def restore_full_backup_form(
     request: Request,
     backup_file: UploadFile = File(...),
     confirmation: str = Form(...),
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(default=""),
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
     _require_backup_restore_auth(request)
@@ -2713,8 +2774,15 @@ async def restore_full_backup_form(
             },
         )
 
-    content = await backup_file.read(settings.max_backup_restore_bytes + 1)
-    await backup_file.close()
+    _confirm_credential_change(
+        db,
+        request,
+        action="restore",
+        csrf_token=csrf_token,
+        current_password=current_password,
+    )
+    # Keep blocking database work and upload reads in the same worker thread.
+    content = backup_file.file.read(settings.max_backup_restore_bytes + 1)
     if len(content) > settings.max_backup_restore_bytes:
         max_upload_mb = settings.max_backup_restore_bytes // (1024 * 1024)
         return _diagnostics_redirect(
@@ -2748,6 +2816,9 @@ async def restore_full_backup_form(
             },
         )
 
+    # Restore invalidated all existing sessions. Only the newly verified operator returns.
+    mark_request_authenticated(db, request, settings, public_device=False)
+    db.commit()
     return _diagnostics_redirect(
         "data-backup",
         {
@@ -2805,6 +2876,8 @@ def restore_automatic_backup_form(
     request: Request,
     filename: str = Form(...),
     confirmation: str = Form(...),
+    csrf_token: str = Form(default=""),
+    current_password: str = Form(default=""),
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
     """Restore a retained automatic backup selected from the Diagnostics page."""
@@ -2821,6 +2894,13 @@ def restore_automatic_backup_form(
             },
         )
 
+    _confirm_credential_change(
+        db,
+        request,
+        action="restore",
+        csrf_token=csrf_token,
+        current_password=current_password,
+    )
     try:
         content = read_automatic_backup_content(
             settings.automatic_backup_dir,
@@ -2856,6 +2936,9 @@ def restore_automatic_backup_form(
             },
         )
 
+    # Restore invalidated all existing sessions. Only the newly verified operator returns.
+    mark_request_authenticated(db, request, settings, public_device=False)
+    db.commit()
     return _diagnostics_redirect(
         "automatic-backups",
         {

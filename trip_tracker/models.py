@@ -401,6 +401,44 @@ class WebLoginAudit(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class WebSession(Base):
+    """Revocable browser login. Only the digest of the opaque cookie token is persisted."""
+
+    __tablename__ = "web_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_binding: Mapped[str] = mapped_column(String(64))
+    public_device: Mapped[bool] = mapped_column(Boolean)
+    idle_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class WebAuthnChallenge(Base):
+    """Short-lived WebAuthn ceremony tied to a browser and one operation."""
+
+    __tablename__ = "webauthn_challenges"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(32))
+    account_handle: Mapped[str] = mapped_column(String(128))
+    session_hash: Mapped[str] = mapped_column(String(64))
+    challenge: Mapped[str] = mapped_column(String(256))
+    origin: Mapped[str] = mapped_column(String(512))
+    rp_id: Mapped[str] = mapped_column(String(253))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class WebLoginThrottle(Base):
+    """Per-client failure window shared across application processes."""
+
+    __tablename__ = "web_login_throttles"
+
+    client_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    failed_count: Mapped[int] = mapped_column(Integer)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class PasskeyCredential(Base):
     """WebAuthn passkey credential for the single configured web-login user."""
 

@@ -1,5 +1,8 @@
 import re
+import tomllib
 from pathlib import Path
+
+from trip_tracker import __version__
 
 COMPOSE_FILE = Path("docker-compose.yml")
 STACK_FILE = Path("docker-stack.yml")
@@ -56,6 +59,33 @@ def test_app_container_requires_production_web_login_secrets() -> None:
     assert 'PASSKEY_RP_NAME: "${PASSKEY_RP_NAME:-Trip Tracker}"' in app_block
     assert 'PASSKEY_RP_ID: "${PASSKEY_RP_ID:-}"' in app_block
     assert 'PASSKEY_ORIGIN: "${PASSKEY_ORIGIN:-}"' in app_block
+
+
+def test_browser_security_defaults_match_in_compose_swarm_and_example() -> None:
+    """Keep connector trust consistent across the two browser services."""
+    defaults = {
+        "WEB_SESSION_COOKIE_SECURE": "true",
+        "WEB_SESSION_IDLE_SECONDS": "86400",
+        "WEB_SESSION_MAX_SECONDS": "1209600",
+        "WEB_TRUSTED_PROXY_CIDRS": "",
+        "WEB_ALLOWED_CIDRS": "",
+    }
+    example = DOCKER_ENV_FILE.read_text(encoding="utf-8").splitlines()
+    for name, value in defaults.items():
+        assert example.count(f"{name}={value}") == 1
+
+    for deployment in (COMPOSE_FILE, STACK_FILE):
+        config = deployment.read_text(encoding="utf-8")
+        app = _service_block(config, "ttapp")
+        nginx = _service_block(config, "ttnginx")
+        tunnel = _service_block(config, "cloudflared")
+        for name, value in defaults.items():
+            setting = f'{name}: "${{{name}:-{value}}}"'
+            if name != "WEB_ALLOWED_CIDRS":
+                assert setting in app
+            if name in {"WEB_TRUSTED_PROXY_CIDRS", "WEB_ALLOWED_CIDRS"}:
+                assert setting in nginx
+            assert name not in tunnel
 
 
 def test_app_container_exposes_pushover_health_settings() -> None:
@@ -219,10 +249,22 @@ def test_swarm_stack_has_optional_local_postgres_overlay() -> None:
     )
     assert "POSTGRES_DATA_VOLUME=trip-tracker-postgres-data" in env_text
     assert "trip-tracker-internal" in local_postgres_text
-    assert "APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.3" in env_text
-    assert "NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.3" in env_text
     assert "APP_UID=1000" in env_text
     assert "APP_GID=100" in env_text
+
+
+def test_package_and_deployment_versions_match() -> None:
+    """The release workflow reads pyproject.toml, while operators use the stack examples."""
+    version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    assert version == __version__ == Path("VERSION").read_text(encoding="utf-8").strip()
+    example = DOCKER_ENV_FILE.read_text(encoding="utf-8").splitlines()
+    for component in ("app", "nginx"):
+        image = f"ghcr.io/cosmicc/trip-tracker-{component}:{version}"
+        assert f"{component.upper()}_IMAGE={image}" in example
+        for doc in ("README.md", "INSTALL.md"):
+            assert image in Path(doc).read_text(encoding="utf-8")
 
 
 def test_swarm_image_workflow_publishes_versioned_and_immutable_tags() -> None:

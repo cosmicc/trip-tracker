@@ -1,42 +1,78 @@
 #!/usr/bin/env sh
+# Generate browser-only policy. A bad list must not disable OwnTracks ingestion.
 set -eu
+set -f  # Do not expand tokens from environment settings as filenames.
 
 access_file="${WEB_ACCESS_CONF_PATH:-/etc/nginx/includes/web-access.conf}"
-allowed_cidrs="${WEB_ALLOWED_CIDRS:-}"
-
 mkdir -p "$(dirname "${access_file}")"
 
-if [ -z "$(printf '%s' "${allowed_cidrs}" | tr -d '[:space:]')" ]; then
-    printf 'allow all;\n' > "${access_file}"
-    echo "Trip Tracker web UI access: WEB_ALLOWED_CIDRS is blank, allowing all clients"
-    exit 0
-fi
-
-: > "${access_file}"
-has_rules=0
-
-for cidr in $(printf '%s' "${allowed_cidrs}" | tr ',' ' '); do
-    if [ "${cidr}" = "all" ]; then
-        printf 'allow all;\n' > "${access_file}"
-        echo "Trip Tracker web UI access: allowing all clients"
-        exit 0
+# Both tables are evaluated only by the browser locations.
+# Keep nginx variables literal and split comma/whitespace lists with globbing off.
+# shellcheck disable=SC2016,SC2046
+render_policy() {
+    printf 'geo $remote_addr $trip_tracker_web_peer {\n'
+    set -- $(printf '%s' "${WEB_TRUSTED_PROXY_CIDRS:-}" | tr ',' ' ')
+    if [ "$#" -eq 0 ]; then
+        case "${WEB_TRUSTED_PROXY_CIDRS:-}" in *,*) return 1 ;; esac
+        # Until a connector is configured, disable IP-based decisions entirely.
+        printf '    default unverified;\n}\n'
+        printf 'geo $trip_tracker_cf_ip $trip_tracker_web_allowed { default 1; }\n'
+        echo 'WEB_TRUSTED_PROXY_CIDRS unset. Browser visitor IP filtering and automatic blocking are disabled.' >&2
+        return 0
+    else
+        printf '    default deny;\n'
+        for cidr in "$@"; do
+            # nginx will check address syntax and prefix length. Disallow
+            # trust-all and configuration tokens before emitting directives.
+            case "$cidr" in *[!0-9a-fA-F:./]*|*/0*) return 1 ;; esac
+            printf '    %s tunnel;\n' "$cidr"
+        done
     fi
+    printf '}\n'
 
-    if ! printf '%s' "${cidr}" | grep -Eq '^[0-9A-Fa-f:.\/]+$'; then
-        echo "Invalid WEB_ALLOWED_CIDRS entry: ${cidr}" >&2
-        echo "Use comma-separated CIDR blocks, for example: 192.168.1.0/24,10.8.0.0/24" >&2
-        exit 1
+    printf 'geo $trip_tracker_cf_ip $trip_tracker_web_allowed {\n'
+    set -- $(printf '%s' "${WEB_ALLOWED_CIDRS:-}" | tr ',' ' ')
+    if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = all ]; }; then
+        case "${WEB_ALLOWED_CIDRS:-}" in *,*) return 1 ;; esac
+        printf '    default 1;\n'
+    else
+        printf '    default 0;\n'
+        for cidr in "$@"; do
+            case "$cidr" in *[!0-9a-fA-F:./]*) return 1 ;; esac
+            printf '    %s 1;\n' "$cidr"
+        done
     fi
+    printf '}\n'
+}
 
-    printf 'allow %s;\n' "${cidr}" >> "${access_file}"
-    has_rules=1
-done
+# Test only the generated tables, independently of upstream DNS or availability.
+# Reject nginx warnings too (e.g. a prefix silently widened by dropping host bits).
+workdir=$(mktemp -d)
+trap 'rm -rf "$workdir"' EXIT
+cat > "$workdir/check.conf" <<'CONF'
+pid nginx.pid;
+error_log stderr;
+events {}
+http {
+    access_log off;
+    client_body_temp_path body;
+    proxy_temp_path proxy;
+    fastcgi_temp_path fastcgi;
+    uwsgi_temp_path uwsgi;
+    scgi_temp_path scgi;
+    map $remote_addr $trip_tracker_cf_ip { default $remote_addr; }
+    include rules.conf;
+}
+CONF
 
-if [ "${has_rules}" = "0" ]; then
-    printf 'allow all;\n' > "${access_file}"
-    echo "Trip Tracker web UI access: no CIDR entries found, allowing all clients"
-    exit 0
+if render_policy > "$workdir/rules.conf" &&
+    nginx -tq -e stderr -p "$workdir/" -c check.conf 2> "$workdir/check.log" &&
+    ! grep -q '\[warn\]' "$workdir/check.log"; then
+    cat "$workdir/rules.conf" > "$access_file"
+else
+    echo 'Invalid WEB_TRUSTED_PROXY_CIDRS or WEB_ALLOWED_CIDRS. Browser access denied.' >&2
+    cat > "$access_file" <<'CONF'
+geo $remote_addr $trip_tracker_web_peer { default deny; }
+geo $trip_tracker_cf_ip $trip_tracker_web_allowed { default 0; }
+CONF
 fi
-
-printf 'deny all;\n' >> "${access_file}"
-echo "Trip Tracker web UI access: restricted to WEB_ALLOWED_CIDRS=${allowed_cidrs}"
