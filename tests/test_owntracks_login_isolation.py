@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from starlette.datastructures import State
 from starlette.testclient import TestClient
 
 from trip_tracker.api.routes import get_owntracks_session_factory
@@ -60,7 +61,7 @@ def test_encrypted_device_retries_are_independent_of_browser_login(
         pytest.fail("Device ingestion must not consult browser authentication or its database")
 
     monkeypatch.setitem(app.dependency_overrides, get_db, no_browser_access)
-    monkeypatch.setattr(app.state, "web_session_factory", no_browser_access)
+    monkeypatch.setattr(app, "state", State({"web_session_factory": no_browser_access}))
     # No lifespan context: background workers must not start during an in-process upload.
     client = TestClient(
         app,

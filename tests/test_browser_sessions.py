@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from starlette.datastructures import State
 from starlette.testclient import TestClient
 from test_passkey_security import ORIGIN, TestAuthenticator
 
@@ -65,7 +66,7 @@ def site(monkeypatch):
             monkeypatch.setitem(middleware.kwargs, "settings", settings)
     monkeypatch.setattr(app, "middleware_stack", None)
     monkeypatch.setitem(app.dependency_overrides, get_db, database)
-    monkeypatch.setattr(app.state, "web_session_factory", factory)
+    monkeypatch.setattr(app, "state", State({"web_session_factory": factory}))
     monkeypatch.setattr(auth, "get_settings", lambda: settings)
     monkeypatch.setattr(routes, "get_settings", lambda: settings)
     try:
@@ -342,7 +343,7 @@ def test_missing_session_storage_returns_only_outage_page(site, monkeypatch):
     def unavailable():
         raise OperationalError("SELECT", {}, Exception("offline"))
 
-    monkeypatch.setattr(app.state, "web_session_factory", unavailable)
+    monkeypatch.setattr(app, "state", State({"web_session_factory": unavailable}))
     outage = client.get("/diagnostics")
     assert outage.headers["X-Trip-Tracker-Limp-Mode"] == "true"
     assert "Service Temporarily Unavailable" in outage.text
