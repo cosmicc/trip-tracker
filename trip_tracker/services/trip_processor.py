@@ -24,8 +24,9 @@ from trip_tracker.services.mileage import (
     resequence_all_trip_odometers_to_manual_reading,
     site_indexes,
 )
+from trip_tracker.services.page_summaries import page_summary
 from trip_tracker.services.retention import RetentionResult, purge_processed_owntracks_locations
-from trip_tracker.services.timezone import datetime_to_local_date, datetime_to_utc
+from trip_tracker.services.timezone import datetime_to_local_date, datetime_to_utc, local_today
 
 logger = logging.getLogger(__name__)
 trip_logger = logging.getLogger("trip_tracker.trip_calculation")
@@ -407,6 +408,15 @@ class AutomaticTripProcessor:
             except Exception:
                 logger.exception("Automatic trip processing failed")
                 return
+
+        # Warm only after the processor commits. Summary failure must never undo
+        # ingestion, checkpoint advancement or retention, or stop future passes.
+        try:
+            with SessionLocal() as db:
+                today = local_today()
+                page_summary(db, today.year, today.month, include_state=True)
+        except Exception:
+            logger.exception("Could not refresh OwnTracks page summaries")
 
         if result.generated or result.retention.total or result.repaired_trip_count:
             logger.info(

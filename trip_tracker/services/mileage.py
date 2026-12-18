@@ -138,14 +138,22 @@ def distance_meters(site: Site, location: OwnTracksLocation) -> Decimal:
 
 
 def nearest_site(location: OwnTracksLocation, sites: list[Site]) -> Site | None:
-    matches = [
-        (distance_meters(site, location), site)
-        for site in sites
-        if distance_meters(site, location) <= Decimal(site.radius_m)
-    ]
-    if not matches:
-        return None
-    return min(matches, key=lambda item: item[0])[1]
+    """Find the closest in-radius waypoint, preserving input order for ties."""
+    latitude = float(location.latitude)
+    closest = None
+    best_distance = None
+    for site in sites:
+        # A degree of latitude spans over 111 km on our sphere. Use a lower
+        # bound to skip only impossible matches, even at the poles or dateline.
+        # Keep the original calculation for any malformed historical coordinates.
+        site_latitude = float(site.latitude)
+        if abs(latitude) <= 90 and abs(site_latitude) <= 90:
+            if abs(latitude - site_latitude) * 110_000 > site.radius_m:
+                continue
+        distance = distance_meters(site, location)
+        if distance <= site.radius_m and (best_distance is None or distance < best_distance):
+            closest, best_distance = site, distance
+    return closest
 
 
 def _date_range_bounds(start_date: date, end_date: date) -> tuple[datetime, datetime]:
@@ -256,8 +264,10 @@ def same_saved_waypoint(
     """Return true when two OwnTracks rows are inside the same saved waypoint."""
 
     first_site = site_for_location(first_location, sites, sites_by_name, sites_by_region_id)
+    if first_site is None:
+        return False
     second_site = site_for_location(second_location, sites, sites_by_name, sites_by_region_id)
-    return first_site is not None and second_site is not None and first_site.id == second_site.id
+    return second_site is not None and first_site.id == second_site.id
 
 
 def owntracks_segment_miles(

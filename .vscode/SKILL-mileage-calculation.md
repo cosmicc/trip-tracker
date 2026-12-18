@@ -12,6 +12,25 @@ The mileage calculation system in [trip_tracker/services/mileage.py](trip_tracke
 
 ---
 
+## Incremental page summaries
+
+Use `page_summaries.page_summary` for the Dashboard and selected Work Trips month.
+Each process retains four month entries and one movement state. PostgreSQL returns ordered
+event IDs and row versions (`xmin`), including the last point before the local month.
+The version of both endpoints identifies each segment. An insertion or removal changes
+adjacency, so subtract displaced segments and add the new ones to the ending local date.
+An unchanged path needs no GPS coordinate reload. SQLite tests use content hashes.
+
+Keep the original segment formula, including per-segment rounding and same-waypoint
+drift suppression. Skip distant latitude candidates only with a conservative lower bound.
+Preserve timestamp ordering with ID ties, time zone changes, and active waypoint inputs.
+Use the greater of retained and raw monthly miles and counts, without writing live totals
+into the retention table. Raw totals must be free to decrease after corrections.
+
+Run `tests/test_page_summaries.py`, `tests/test_mileage.py` and `tests/test_web.py`.
+Compare cold and warm runs separately. Use read-only transactions and report aggregate
+timings only. Keep all Recent Work Trips rows together when timing the Dashboard.
+
 ## Mileage Calculation Priority
 
 When a trip is generated, mileage is determined by this priority order:

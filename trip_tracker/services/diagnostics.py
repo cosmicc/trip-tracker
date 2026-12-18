@@ -174,19 +174,6 @@ def _site_indexes(sites: list[Site]) -> tuple[dict[str, Site], dict[str, Site]]:
     return sites_by_name, sites_by_region_id
 
 
-def _site_for_location(
-    location: OwnTracksLocation,
-    sites: list[Site],
-    sites_by_name: dict[str, Site],
-    sites_by_region_id: dict[str, Site],
-) -> Site | None:
-    """Match a non-leave OwnTracks row to a saved site using normal waypoint matching rules."""
-
-    if _transition_event(location) == "leave":
-        return None
-    return site_for_location(location, sites, sites_by_name, sites_by_region_id)
-
-
 def _distance_from_previous_miles(
     previous_location: OwnTracksLocation | None,
     location: OwnTracksLocation,
@@ -306,6 +293,7 @@ def owntracks_movement_diagnostics(
     *,
     history_limit: int = 500,
     state_change_limit: int = 30,
+    active_sites: list[Site] | None = None,
 ) -> OwnTracksMovementDiagnostics:
     """Infer current waypoint/travel state and recent state changes from OwnTracks rows."""
 
@@ -319,7 +307,10 @@ def owntracks_movement_diagnostics(
         )
     )
     locations = list(reversed(newest_locations))
-    sites = list(db.scalars(select(Site).where(Site.active.is_(True)).order_by(Site.name.asc())))
+    # A summary refresh supplies the exact waypoint snapshot used by its cache key.
+    sites = active_sites
+    if sites is None:
+        sites = list(db.scalars(select(Site).where(Site.active.is_(True)).order_by(Site.name)))
     sites_by_name, sites_by_region_id = _site_indexes(sites)
 
     # State variables represent the latest known position while replaying stored OwnTracks rows.
@@ -334,7 +325,7 @@ def owntracks_movement_diagnostics(
     for location in locations:
         event = _transition_event(location)
         event_site = site_for_location(location, sites, sites_by_name, sites_by_region_id)
-        location_site = _site_for_location(location, sites, sites_by_name, sites_by_region_id)
+        location_site = None if event == "leave" else event_site
         distance_miles = _distance_from_previous_miles(previous_location, location)
         latest_distance_miles = distance_miles
         latest_detected_at = location.captured_at

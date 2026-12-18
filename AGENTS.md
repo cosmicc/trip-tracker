@@ -72,6 +72,13 @@ backward-compatibility handling.
   distance source
 - Supports manual trip entry and deletion with suppression records
 
+**[page_summaries.py](trip_tracker/services/page_summaries.py)** — Dashboard and Work Trips
+- The automatic processor warms current daily and monthly distances and Dashboard location
+  state after processing. Both pages validate the selected month on every read. See the
+  [mileage guide](.vscode/SKILL-mileage-calculation.md#incremental-page-summaries).
+- Keep these disposable results separate from durable retention summaries, trip generation,
+  master odometers, Diagnostics safety checks and PDF inputs. No schema or backup changes.
+
 **[gas_prices.py](trip_tracker/services/gas_prices.py)** — Reimbursement calculation
 - `GasPriceProvider` abstract class with two implementations:
   - `AaaMichiganGasPriceProvider` - Scrapes AAA website (default)

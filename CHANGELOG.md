@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.8 - Unreleased
+
+### Added
+- Dashboard and Work Trips share per-process OwnTracks daily and monthly distance totals.
+  The background trip processor also prepares the current Dashboard location state.
+
+### Changed
+- Both pages check for updated GPS records and waypoint edits on each load. Work Trips
+  reuses the displayed trips and expenses for its totals. Dashboard groups its work mileage
+  and counts in one database query. No migration or configuration change is required.
+
+### Fixed
+- Repeated page views no longer recalculate every GPS segment or replay unchanged location
+  history. Delayed uploads replace the affected segments, including across local midnight.
+- Waypoint searches skip sites outside the possible latitude range and retain the same
+  distance and radius checks for all candidates.
+
 ## 1.5.7 - 12.17.2026
 
 ### Added

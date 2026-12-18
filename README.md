@@ -12,6 +12,9 @@ service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before 
 - FastAPI web app with server-rendered review screens.
 - Dashboard opens with a loading message before fetching calculated mileage and reimbursement
   summaries, starts the loaded page with its summary cards, and shows app-local time at the bottom.
+- Dashboard and Work Trips share mileage totals prepared in the background. The first visit
+  after a restart, a waypoint edit, or a switch to an uncached month can take longer.
+  Both pages check for new or delayed GPS events on each load.
 - PostgreSQL models and Alembic migration.
 - OwnTracks HTTP endpoint at `/api/owntracks` and Recorder-compatible `/api/pub`.
 - Retry-safe HTTP ingestion that returns `503 Service Unavailable` while PostgreSQL is unavailable

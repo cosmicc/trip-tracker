@@ -21,6 +21,14 @@ retention after ingestion has returned.
 
 ---
 
+## Preparing page summaries
+
+After a successful processor pass, use a separate session to warm the current app-local
+month and Dashboard location state. Keep this outside the processing lock. Failure must
+leave committed data intact and allow retry on the next pass. The web reader can refresh
+independently when events arrive, processing is disabled, or a different month is selected.
+Never make OwnTracks ingestion wait for the summary cache.
+
 ## Trip Generation Logic
 
 ### How Trips Are Created

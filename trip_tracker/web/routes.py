@@ -89,14 +89,9 @@ from trip_tracker.services.mileage import (
     emergency_rebuild_trip_odometers_to_manual_reading,
     mark_trip_user_edited,
     monthly_miles,
-    owntracks_segment_miles,
     resequence_month_trip_odometers_from,
-    site_indexes,
 )
-from trip_tracker.services.owntracks_rollups import (
-    owntracks_monthly_event_count,
-    owntracks_monthly_total_miles,
-)
+from trip_tracker.services.page_summaries import PageSummary, page_summary
 from trip_tracker.services.passkeys import (
     PasskeyCeremonyError,
     begin_passkey_authentication,
@@ -127,7 +122,6 @@ from trip_tracker.services.runtime_status import build_runtime_status
 from trip_tracker.services.timezone import (
     datetime_to_local,
     datetime_to_utc,
-    local_day_bounds,
     local_now,
     local_today,
 )
@@ -432,152 +426,30 @@ def _month_date_bounds(year: int, month: int) -> tuple[date, date]:
     return start_date, end_date
 
 
-def _month_datetime_bounds(year: int, month: int) -> tuple[datetime, datetime]:
-    """Return UTC datetime bounds for one complete local dashboard month."""
-
-    start_date, end_date = _month_date_bounds(year, month)
-    start_dt, _ = local_day_bounds(start_date)
-    end_dt, _ = local_day_bounds(end_date)
-    return start_dt, end_dt
-
-
-def _trip_miles_for_date_range(db: Session, start_date: date, end_date: date) -> Decimal:
-    """Sum stored trip miles for a half-open local date range."""
-
-    total = db.scalar(
-        select(func.coalesce(func.sum(Trip.miles), 0))
-        .where(Trip.trip_date >= start_date)
-        .where(Trip.trip_date < end_date)
-    )
-    return _quantize_distance(Decimal(str(total or "0.0")))
-
-
-def _trip_count_for_date_range(db: Session, start_date: date, end_date: date) -> int:
-    """Count trips in a half-open local date range."""
-
-    return int(
-        db.scalar(
-            select(func.count(Trip.id))
-            .where(Trip.trip_date >= start_date)
-            .where(Trip.trip_date < end_date)
-        )
-        or 0
-    )
-
-
-def _monday_week_date_bounds(today: date) -> tuple[date, date]:
-    """Return the Monday-Sunday app-local week containing today."""
-
-    week_start = today - timedelta(days=today.weekday())
-    return week_start, week_start + timedelta(days=7)
-
-
-def _dashboard_work_trip_counts(
-    db: Session,
-    *,
-    today: date,
-    year: int,
-    month: int,
-) -> dict[str, int]:
-    """Return Work Trips counts for the Dashboard count card."""
-
-    tomorrow = today + timedelta(days=1)
-    week_start, week_end = _monday_week_date_bounds(today)
+def _dashboard_distance_summary(
+    db: Session, *, today: date, year: int, month: int, path: PageSummary | None = None
+) -> dict:
+    """Combine fresh trip counts and mileage with the same validated OwnTracks path."""
+    path = path or page_summary(db, year, month)
     month_start, month_end = _month_date_bounds(year, month)
-    return {
-        "today": _trip_count_for_date_range(db, today, tomorrow),
-        "week": _trip_count_for_date_range(db, week_start, week_end),
-        "month": _trip_count_for_date_range(db, month_start, month_end),
-    }
-
-
-def _owntracks_location_before(
-    db: Session,
-    before_dt: datetime,
-) -> OwnTracksLocation | None:
-    """Return the latest OwnTracks row before a UTC boundary."""
-
-    return db.scalar(
-        select(OwnTracksLocation)
-        .where(OwnTracksLocation.captured_at < before_dt)
-        .order_by(OwnTracksLocation.captured_at.desc(), OwnTracksLocation.id.desc())
-        .limit(1)
-    )
-
-
-def _owntracks_locations_in_range(
-    db: Session,
-    start_dt: datetime,
-    end_dt: datetime,
-) -> list[OwnTracksLocation]:
-    """Return OwnTracks rows inside a UTC range in chronological order."""
-
-    return list(
-        db.scalars(
-            select(OwnTracksLocation)
-            .where(OwnTracksLocation.captured_at >= start_dt)
-            .where(OwnTracksLocation.captured_at < end_dt)
-            .order_by(OwnTracksLocation.captured_at.asc(), OwnTracksLocation.id.asc())
-        )
-    )
-
-
-def _owntracks_path_locations_for_datetime_range(
-    db: Session,
-    start_dt: datetime,
-    end_dt: datetime,
-) -> list[OwnTracksLocation]:
-    """Return path rows used to count segments ending inside the UTC range."""
-
-    previous_location = _owntracks_location_before(db, start_dt)
-    locations = _owntracks_locations_in_range(db, start_dt, end_dt)
-    if previous_location is None:
-        return locations
-    return [previous_location, *locations]
-
-
-def _owntracks_total_miles_for_datetime_range(
-    db: Session,
-    start_dt: datetime,
-    end_dt: datetime,
-) -> Decimal:
-    """Calculate total driven distance directly from OwnTracks coordinate points."""
-
-    path_locations = _owntracks_path_locations_for_datetime_range(db, start_dt, end_dt)
-    if len(path_locations) < 2:
-        return Decimal("0.0")
-
-    sites = list(db.scalars(select(Site).where(Site.active.is_(True)).order_by(Site.name.asc())))
-    sites_by_name, sites_by_region_id = site_indexes(sites)
-    total_miles = Decimal("0.0")
-    previous_location = path_locations[0]
-    for location in path_locations[1:]:
-        total_miles += owntracks_segment_miles(
-            previous_location,
-            location,
-            sites,
-            sites_by_name,
-            sites_by_region_id,
-        )
-        previous_location = location
-
-    return _quantize_distance(total_miles)
-
-
-def _dashboard_distance_summary(db: Session, *, today: date, year: int, month: int) -> dict:
-    """Return dashboard distance totals for today and the current month."""
-
-    tomorrow = today + timedelta(days=1)
-    today_start_dt, today_end_dt = local_day_bounds(today)
+    week_start = today - timedelta(days=today.weekday())
+    week_end = week_start + timedelta(days=7)
+    in_month = (Trip.trip_date >= month_start) & (Trip.trip_date < month_end)
+    in_week = (Trip.trip_date >= week_start) & (Trip.trip_date < week_end)
+    on_day = Trip.trip_date == today
+    totals = db.execute(
+        select(
+            func.sum(Trip.miles).filter(on_day).label("day_miles"),
+            func.sum(Trip.miles).filter(in_month).label("month_miles"),
+            func.count(Trip.id).filter(on_day).label("day_count"),
+            func.count(Trip.id).filter(in_week).label("week_count"),
+            func.count(Trip.id).filter(in_month).label("month_count"),
+        ).where(in_month | in_week)
+    ).one()
     today_components = _distance_components(
-        _owntracks_total_miles_for_datetime_range(
-            db,
-            today_start_dt,
-            today_end_dt,
-        ),
-        _trip_miles_for_date_range(db, today, tomorrow),
+        path.daily_miles.get(today, Decimal("0.0")), totals.day_miles or Decimal("0.0")
     )
-    month_components = _monthly_distance_components(db, year=year, month=month)
+    month_components = _distance_components(path.total_miles, totals.month_miles or Decimal("0.0"))
     return {
         "today_total": today_components["total"],
         "today_trips": today_components["trips"],
@@ -585,34 +457,10 @@ def _dashboard_distance_summary(db: Session, *, today: date, year: int, month: i
         "month_total": month_components["total"],
         "month_trips": month_components["trips"],
         "month_non_trips": month_components["non_trips"],
+        "work_trip_counts": {
+            "today": totals.day_count, "week": totals.week_count, "month": totals.month_count,
+        },
     }
-
-
-def _monthly_distance_components(db: Session, *, year: int, month: int) -> dict[str, Decimal]:
-    """Return selected-month distance components for Trips and Dashboard cards."""
-
-    month_start_date, month_end_date = _month_date_bounds(year, month)
-    return _distance_components(
-        owntracks_monthly_total_miles(db, year=year, month=month),
-        _trip_miles_for_date_range(db, month_start_date, month_end_date),
-    )
-
-
-def _owntracks_event_count_for_datetime_range(
-    db: Session,
-    start_dt: datetime,
-    end_dt: datetime,
-) -> int:
-    """Count OwnTracks rows captured inside a half-open UTC datetime range."""
-
-    return int(
-        db.scalar(
-            select(func.count(OwnTracksLocation.id))
-            .where(OwnTracksLocation.captured_at >= start_dt)
-            .where(OwnTracksLocation.captured_at < end_dt)
-        )
-        or 0
-    )
 
 
 def _trips_month_summary(
@@ -620,7 +468,8 @@ def _trips_month_summary(
     *,
     year: int,
     month: int,
-    trip_count: int,
+    trips: list[Trip],
+    expenses: list[MonthlyReportExpense],
 ) -> dict:
     """Return compact selected-month metrics shown above the Trips add form."""
 
@@ -633,20 +482,24 @@ def _trips_month_summary(
         .order_by(MonthlyGasPrice.updated_at.desc(), MonthlyGasPrice.id.desc())
         .limit(1)
     )
-    distance_components = _monthly_distance_components(db, year=year, month=month)
+    path = page_summary(db, year, month)
+    work_miles = sum((trip.miles for trip in trips), Decimal("0.0"))
+    distance_components = _distance_components(path.total_miles, work_miles)
     reimbursement_summary = _dashboard_reimbursement_summary(
         db,
         year=year,
         month=month,
         monthly_gas=monthly_gas,
         vehicle_mpg=settings.vehicle_mpg,
+        total_miles=work_miles,
+        expenses=expenses,
     )
     return {
         "month_total": distance_components["total"],
         "month_trips": distance_components["trips"],
         "month_non_trips": distance_components["non_trips"],
-        "owntracks_event_count": owntracks_monthly_event_count(db, year=year, month=month),
-        "trip_count": trip_count,
+        "owntracks_event_count": path.event_count,
+        "trip_count": len(trips),
         "reimbursement": reimbursement_summary,
         "monthly_gas": monthly_gas,
         "monthly_gas_message": "" if monthly_gas is not None else "No monthly price",
@@ -660,12 +513,17 @@ def _dashboard_reimbursement_summary(
     month: int,
     monthly_gas: MonthlyGasPrice | None,
     vehicle_mpg: Decimal,
+    total_miles: Decimal | None = None,
+    expenses: list[MonthlyReportExpense] | None = None,
 ) -> dict[str, Decimal | str | None]:
     """Return the current-month reimbursement total using the same math as the PDF report."""
 
-    total_miles = monthly_miles(db, year, month)
+    if total_miles is None:
+        total_miles = monthly_miles(db, year, month)
     reimbursement_gallons = calculate_reimbursement_gallons(total_miles, vehicle_mpg)
-    expense_total = extra_expense_total(_monthly_report_expenses(db, year=year, month=month))
+    if expenses is None:
+        expenses = _monthly_report_expenses(db, year=year, month=month)
+    expense_total = extra_expense_total(expenses)
     if monthly_gas is None:
         return {
             "total": None,
@@ -728,7 +586,8 @@ def _trips_template_context(db: Session, *, year: int, month: int) -> dict[str, 
         db,
         year=year,
         month=month,
-        trip_count=len(all_trips),
+        trips=all_trips,
+        expenses=monthly_report_expenses,
     )
     waypoints = _waypoints_for_trip_forms(db)
     suppressed_trips = list(
@@ -1886,29 +1745,22 @@ def _dashboard_template_context(db: Session) -> dict:
     app_today = app_now.date()
     year, month = _year_month_for_local_date(app_today)
     monthly_gas, _ = _monthly_gas_context(db, year, month)
+    path = page_summary(db, year, month, include_state=True)
     distance_summary = _dashboard_distance_summary(
-        db,
-        today=app_today,
-        year=year,
-        month=month,
+        db, today=app_today, year=year, month=month, path=path
     )
-    location_count = owntracks_monthly_event_count(db, year=year, month=month)
-    work_trip_counts = _dashboard_work_trip_counts(
-        db,
-        today=app_today,
-        year=year,
-        month=month,
-    )
+    location_count = path.event_count
+    work_trip_counts = distance_summary["work_trip_counts"]
     reimbursement_summary = _dashboard_reimbursement_summary(
         db,
         year=year,
         month=month,
         monthly_gas=monthly_gas,
         vehicle_mpg=settings.vehicle_mpg,
+        total_miles=distance_summary["month_trips"],
     )
     latest_odometer = _latest_odometer_reading(db)
-    movement_diagnostics = owntracks_movement_diagnostics(db)
-    location_state = _dashboard_location_state(movement_diagnostics.current_state)
+    location_state = _dashboard_location_state(path.state)
     recent_trips = list(
         db.scalars(
             select(Trip)

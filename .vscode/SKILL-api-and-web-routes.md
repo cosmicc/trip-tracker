@@ -270,6 +270,10 @@ curl -X POST http://localhost:8000/api/owntracks \
   month rollover should not delete older month data to make these cards reset. Selected-month
   Work Trips summary cards should use monthly OwnTracks summary rollups when raw OwnTracks rows
   have aged out.
+- Use one validated `page_summary` per content request. Request movement state only for
+  Dashboard. Use live work trip and expense inputs for reimbursement and editable rows.
+  Keep report fingerprints, Diagnostics and Home odometer authorization independent of
+  the page cache. See [incremental summaries](SKILL-mileage-calculation.md#incremental-page-summaries).
 - The Dashboard root route renders a lightweight loading shell. Keep expensive Dashboard queries in
   `/dashboard/content` and render `dashboard_content.html` there so direct homepage loads can show
   the loading state before calculated cards arrive.
