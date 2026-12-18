@@ -1,14 +1,21 @@
 """Exercise the Cloudflare API boundary without contacting a live account."""
 
+import asyncio
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
 from trip_tracker.config import Settings
+from trip_tracker.models import CloudflareIPBlock
+from trip_tracker.services import block_expiry as expiry
 from trip_tracker.services import cloudflare_blocks as blocks
+from trip_tracker.web.routes import _create_app_cloudflare_block
 
 ACCOUNT = "a" * 32
 LIST = "b" * 32
@@ -31,6 +38,7 @@ RULE = {"enabled": True, "action": "block", "expression": EXPRESSION}
 @pytest.fixture
 def settings():
     return Settings(
+        _env_file=None,
         database_url="sqlite://",
         cloudflare_account_id=ACCOUNT,
         cloudflare_zone_id="e" * 32,
@@ -268,3 +276,174 @@ def test_rule_drift_stops_additions_before_any_write(api, settings, rules):
     replies.extend([metadata(), ("GET", WAF_PATH, rules)])
     with pytest.raises(blocks.CloudflareBlockError, match="WAF rule"):
         blocks.create_cloudflare_ip_block(IP, settings=settings)
+
+
+@pytest.fixture
+def sessions(tmp_path):
+    """Use a fresh database that survives reopening the worker connection."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'browser.db'}")
+    CloudflareIPBlock.__table__.create(engine)
+    try:
+        yield sessionmaker(bind=engine, expire_on_commit=False)
+    finally:
+        engine.dispose()
+
+
+CREATED = datetime(2026, 11, 1, 4, 30, tzinfo=UTC)
+
+
+def saved_block(address=IP, reference=REFERENCE, source="automatic"):
+    return CloudflareIPBlock(
+        ip_address=address, cloudflare_rule_id=reference, source=source, created_at=CREATED
+    )
+
+
+@pytest.mark.parametrize("hours", [1, 24, 72])
+def test_expire_only_due_automatic_browser_blocks(api, settings, sessions, hours):
+    """Use elapsed UTC hours across a DST change and remove only the matching item."""
+    assert settings.cloudflare_auto_block_hours == 24
+    settings.cloudflare_auto_block_hours = hours
+    deadline = CREATED + timedelta(hours=hours)
+    with sessions.begin() as db:
+        db.add_all(
+            [
+                saved_block(),
+                saved_block("203.0.113.11", f"waf:{LIST}:{'1' * 32}", "manual"),
+                saved_block("203.0.113.12", "legacy"),
+                saved_block("203.0.113.13", f"waf:{'2' * 32}:{ITEM}"),
+                saved_block("203.0.113.14", f"waf:{LIST}:{'3' * 32}", "unknown"),
+            ]
+        )
+    with sessions() as db:
+        assert expiry.automatic_block_deadline(db.get(CloudflareIPBlock, 1), settings) == deadline
+    replies, calls = api
+    assert expiry.expire_next_block(sessions, settings, 0, deadline - timedelta(seconds=1)) is None
+    assert not calls
+    replies.extend(
+        [
+            metadata(),
+            ("GET", ITEMS, [entry()]),
+            ("DELETE", ITEMS, {"operation_id": OPERATION}),
+            ("GET", STATUS, {"status": "completed"}),
+            ("GET", ITEMS, []),
+        ]
+    )
+    assert expiry.expire_next_block(sessions, settings, 0, deadline) == 1
+    assert json.loads(calls[2].content) == {"items": [{"id": ITEM}]}
+    assert expiry.expire_next_block(sessions, settings, 0, deadline + timedelta(days=365)) is None
+    with sessions() as db:
+        assert set(db.scalars(select(CloudflareIPBlock.id))) == {2, 3, 4, 5}
+
+
+@pytest.mark.parametrize("problem", ["foreign", "replaced", "denied", "still_present"])
+def test_failed_expiry_retains_row_and_retries(api, settings, sessions, problem):
+    replies, calls = api
+    with sessions.begin() as db:
+        db.add(saved_block())
+    due = CREATED + timedelta(days=2)
+    if problem == "denied":
+        replies.append(("GET", ROOT, httpx.Response(403, json={"success": False})))
+    elif problem == "still_present":
+        replies.extend(
+            [
+                metadata(),
+                ("GET", ITEMS, [entry()]),
+                ("DELETE", ITEMS, {"operation_id": OPERATION}),
+                ("GET", STATUS, {"status": "completed"}),
+                ("GET", ITEMS, [entry()]),
+            ]
+        )
+    else:
+        changed = entry(comment="foreign") if problem == "foreign" else entry(id="1" * 32)
+        replies.extend([metadata(), ("GET", ITEMS, [changed])])
+    assert expiry.expire_next_block(sessions, settings, 0, due) == 1
+    assert expiry.expire_next_block(sessions, settings, 1, due) is None
+    with sessions() as db:
+        assert db.get(CloudflareIPBlock, 1) is not None
+    if problem != "still_present":
+        assert all(request.method == "GET" for request in calls)
+    # A subsequent confirmed absence reconciles an interrupted operation.
+    replies.extend([metadata(), ("GET", ITEMS, [])])
+    assert expiry.expire_next_block(sessions, settings, 0, due) == 1
+    with sessions() as db:
+        assert db.get(CloudflareIPBlock, 1) is None
+
+
+def test_manual_decision_survives_automatic_requests(api, settings, sessions):
+    replies, _ = api
+    with sessions.begin() as db:
+        db.add(saved_block())
+    for source in ("manual", "automatic"):
+        replies.extend([metadata(), ("GET", ITEMS, [entry()])])
+        with sessions() as db:
+            block = _create_app_cloudflare_block(
+                db, IP, source=source, reason=f"{source} reason", settings=settings
+            )
+            assert block.source == "manual"
+            assert block.reason == "manual reason"
+            assert expiry.automatic_block_deadline(block, settings) is None
+    assert expiry.expire_next_block(sessions, settings, 0, CREATED + timedelta(days=365)) is None
+
+
+def test_duplicate_does_not_extend_lifetime_but_new_item_restarts_it(api, settings, sessions):
+    replies, _ = api
+    with sessions.begin() as db:
+        db.add(saved_block())
+    for item_id in (ITEM, "f" * 32):
+        replies.extend([metadata(), ("GET", ITEMS, [entry(id=item_id)])])
+        with sessions() as db:
+            block = _create_app_cloudflare_block(
+                db, IP, source="automatic", reason="test", settings=settings
+            )
+            deadline = expiry.automatic_block_deadline(block, settings)
+            if item_id == ITEM:
+                assert deadline == CREATED + timedelta(days=1)
+            else:
+                assert deadline > datetime.now(UTC) + timedelta(hours=23)
+
+
+def test_scheduler_recovers_and_catches_up_on_startup(monkeypatch, settings, sessions):
+    settings.database_url = str(sessions.kw["bind"].url)
+    with sessions.begin() as db:
+        db.add(saved_block())
+    monkeypatch.setattr(expiry, "utc_now", lambda: CREATED + timedelta(days=3))
+    attempts = []
+
+    def remove(rule_id, **kwargs):
+        attempts.append(rule_id)
+        if len(attempts) == 1:
+            raise blocks.CloudflareBlockError("busy")
+
+    async def tick(seconds):
+        assert seconds == 60
+        if len(attempts) >= 2:
+            raise asyncio.CancelledError
+        assert attempts
+
+    monkeypatch.setattr(expiry, "delete_cloudflare_ip_block", remove)
+    monkeypatch.setattr(expiry.asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(expiry.block_expiry_scheduler(settings))
+    assert attempts == [REFERENCE, REFERENCE]
+    with sessions() as db:
+        assert db.get(CloudflareIPBlock, 1) is None
+
+
+def test_invalid_expiry_setting_preserves_ingestion(monkeypatch):
+    for value in ("0", "-1", "invalid", "8761"):
+        monkeypatch.setenv("CLOUDFLARE_AUTO_BLOCK_HOURS", value)
+        assert Settings(_env_file=None).cloudflare_auto_block_hours == 24
+    monkeypatch.setenv("CLOUDFLARE_AUTO_BLOCK_HOURS", "48")
+    assert Settings(_env_file=None).cloudflare_auto_block_hours == 48
+
+
+def test_disabled_cleanup_never_opens_a_connection(monkeypatch, settings):
+    def unexpected_connection(*args):
+        pytest.fail("Disabled browser blocking must not start an expiry worker")
+
+    monkeypatch.setattr(expiry, "create_configured_engine", unexpected_connection)
+    settings.cloudflare_ip_blocking_enabled = False
+    asyncio.run(expiry.block_expiry_scheduler(settings))
+    settings.cloudflare_ip_blocking_enabled = True
+    settings.cloudflare_api_token = ""
+    asyncio.run(expiry.block_expiry_scheduler(settings))

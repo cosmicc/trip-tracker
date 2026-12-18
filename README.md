@@ -5,7 +5,7 @@ stores them in PostgreSQL, lets you review and edit generated waypoint work trip
 monthly mileage and expense PDF logs.
 
 Upgrading an existing deployment from 1.4.4 or earlier requires coordinated database, storage,
-service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.6.
+service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.7.
 
 ## Current Scope
 
@@ -140,12 +140,12 @@ as database unavailable so the outage page can still start while the setting is 
 entrypoint is waiting before limp mode starts.
 
 Docker Swarm deployments use [docker-stack.yml](docker-stack.yml) instead of `docker-compose.yml`.
-Before deploying 1.5.6, [prepare the dedicated tunnel overlay](INSTALL.md#swarm-tunnel-network)
+Before deploying 1.5.7, [prepare the dedicated tunnel overlay](INSTALL.md#swarm-tunnel-network)
 once and update the stack file. Its fixed subnet keeps browser IP verification working when
 connectors change addresses. The `Build and publish Swarm images` GitHub workflow publishes versioned, `latest`, and
 commit-SHA app and nginx images to GHCR. Set `APP_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-app:1.5.6` and `NGINX_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-nginx:1.5.6` through Portainer or the shell, and deploy the base
+`ghcr.io/cosmicc/trip-tracker-app:1.5.7` and `NGINX_IMAGE` to
+`ghcr.io/cosmicc/trip-tracker-nginx:1.5.7` through Portainer or the shell, and deploy the base
 stack for remote PostgreSQL. Add
 [docker-stack.local-postgres.yml](docker-stack.local-postgres.yml) only when the bundled
 PostgreSQL service should be part of the Swarm stack. In Swarm, configure the Cloudflare Tunnel
@@ -191,7 +191,7 @@ internal container health checks.
 ## Browser sign-in
 
 **Upgrading from 1.5.3?** Read the [login upgrade steps](INSTALL.md#browser-login-and-upgrade)
-before deploying. Deploy both 1.5.6 images together.
+before deploying. Deploy both 1.5.7 images together.
 If you use IP blocking, [switch to the browser-only WAF rule](INSTALL.md#cloudflare-browser-blocks)
 and replace the old token before redeploying.
 All browsers must sign in again. OwnTracks keeps its existing URL, credentials and encryption key.
@@ -473,6 +473,7 @@ CLOUDFLARE_WEB_HOSTNAME=
 CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
+CLOUDFLARE_AUTO_BLOCK_HOURS=24
 PUSHOVER_ENABLED=false
 PUSHOVER_TOKEN=
 PUSHOVER_USER=
@@ -510,6 +511,9 @@ Manual and automatic browser IP blocks use a dedicated Cloudflare list. Before e
 `CLOUDFLARE_IP_BLOCKING_ENABLED`, follow [Cloudflare browser blocks](INSTALL.md#cloudflare-browser-blocks).
 The rule excludes all four OwnTracks upload paths. Automatic blocking requires trusted peers
 and a verified visitor IP. A successful login resets that visitor's failure count.
+Automatic blocks expire 24 hours after creation by default. Set `CLOUDFLARE_AUTO_BLOCK_HOURS`
+to change the lifetime for both existing and new automatic blocks. Manual blocks remain until
+you remove them in **Diagnostics → Cloudflare Blocked IPs**.
 
 Set `PUSHOVER_ENABLED=true`, `PUSHOVER_TOKEN` to the Pushover app API token, and `PUSHOVER_USER`
 to the Pushover user/group key to receive app-health notifications. `PUSHOVER_APP_KEY` and

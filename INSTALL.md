@@ -130,6 +130,7 @@ CLOUDFLARE_WEB_HOSTNAME=
 CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
+CLOUDFLARE_AUTO_BLOCK_HOURS=24
 PUSHOVER_ENABLED=false
 PUSHOVER_TOKEN=
 PUSHOVER_USER=
@@ -207,7 +208,7 @@ still receive machine-readable responses from the app.
 
 1. Keep a private backup and verify access to the deployment settings and current web password.
    Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
-   [1.5.6 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   [1.5.7 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
    and restrict direct access to both services to trusted workloads.
 2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
    existing installation, generate a replacement in a password manager without regenerating
@@ -340,6 +341,25 @@ The app keeps manual reasons locally and changes one list item at a time. If an 
 times out, check the list before retrying. Review historical zone rule IDs separately.
 To stop enforcement, disable this custom rule and turn off the app flag. The flag alone
 does not remove existing entries. Keep blocking disabled if rolling back to an older app.
+
+#### Automatic block expiry in 1.5.7
+
+Set `CLOUDFLARE_AUTO_BLOCK_HOURS` on `ttapp` to a whole number of hours from 1 to 8760.
+The default is 24. Invalid values log a warning and fall back to 24 so device uploads can
+continue. The app calculates deadlines from the original UTC creation time, including for
+existing automatic browser blocks. Shortening this setting can make a block due immediately.
+Restarting the app does not renew a block.
+
+With blocking enabled and configured, the app checks at startup and about once a minute.
+Overdue entries are eligible on the first check. Large backlogs are processed in batches of
+ten. Cloudflare or database outages can delay removal. The app retries and keeps the local
+record until it confirms the matching item is gone. Leave the app and token enabled for cleanup.
+Historical zone rules and items on other lists require separate review.
+
+**Diagnostics → Cloudflare Blocked IPs** shows the local expiry time or **Removal pending**.
+To keep an automatic block permanently, submit its IP and a reason in the manual block form.
+Manual blocks stay until you remove them. For early recovery, sign in from a different
+network and remove the original IP there. The separate login lockout can still apply.
 
 ## Start The Stack
 
@@ -506,9 +526,15 @@ commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both im
 in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
 ```
+
+From 1.5.6, keep the existing overlay, trusted subnet, token, WAF rule and OwnTracks settings.
+The two image updates enable [24-hour expiry](#automatic-block-expiry-in-157) by default.
+To make the lifetime editable in Portainer, add the `CLOUDFLARE_AUTO_BLOCK_HOURS` mapping
+below under `ttapp.environment`. No migration is needed. Rolling both tags back to 1.5.6
+stops cleanup and does not recreate removed blocks.
 
 When upgrading from 1.5.3 or 1.5.4, also follow the [browser upgrade](#browser-login-and-upgrade) and [WAF setup](#cloudflare-browser-blocks).
 Keep the existing stack name, PostgreSQL configuration, mounts, OwnTracks settings and tunnel.
@@ -523,6 +549,7 @@ services:
       CLOUDFLARE_ZONE_ID: "${CLOUDFLARE_ZONE_ID:-}"
       CLOUDFLARE_WEB_HOSTNAME: "${CLOUDFLARE_WEB_HOSTNAME:-}"
       CLOUDFLARE_IP_LIST_ID: "${CLOUDFLARE_IP_LIST_ID:-}"
+      CLOUDFLARE_AUTO_BLOCK_HOURS: "${CLOUDFLARE_AUTO_BLOCK_HOURS:-24}"
       WEB_SESSION_COOKIE_SECURE: "${WEB_SESSION_COOKIE_SECURE:-true}"
       WEB_SESSION_IDLE_SECONDS: "${WEB_SESSION_IDLE_SECONDS:-86400}"
       WEB_SESSION_MAX_SECONDS: "${WEB_SESSION_MAX_SECONDS:-1209600}"
@@ -548,8 +575,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -557,8 +584,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.6
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.6
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```
@@ -770,6 +797,7 @@ CLOUDFLARE_WEB_HOSTNAME=
 CLOUDFLARE_IP_LIST_ID=
 CLOUDFLARE_IP_BLOCK_ALLOWLIST=
 CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS=5
+CLOUDFLARE_AUTO_BLOCK_HOURS=24
 PUSHOVER_ENABLED=false
 PUSHOVER_TOKEN=
 PUSHOVER_USER=

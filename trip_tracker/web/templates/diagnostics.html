@@ -743,6 +743,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         <th>Source</th>
         <th>Reason</th>
         <th>Created</th>
+        <th>Expires</th>
         <th>List item</th>
         <th>Remove</th>
       </tr>
@@ -758,6 +759,13 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         </td>
         <td>{{ block.reason or "-" }}</td>
         <td>{{ block.created_at|local_datetime }}</td>
+        <td>
+          {% set deadline = block_deadlines.get(block.id) %}
+          {% if block.source == 'manual' %}Permanent
+          {% elif not deadline %}Review required
+          {% elif deadline <= block_check_time %}Removal pending
+          {% else %}{{ deadline|local_datetime }}{% endif %}
+        </td>
         <td>
           {% if block.cloudflare_rule_id.startswith("waf:") %}
           <code>{{ block.cloudflare_rule_id.split(":")[-1] }}</code>
@@ -779,7 +787,7 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="6">No app-managed Cloudflare IP blocks found.</td></tr>
+      <tr><td colspan="7">No app-managed Cloudflare IP blocks found.</td></tr>
       {% endfor %}
     </tbody>
   </table>

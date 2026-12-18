@@ -689,6 +689,15 @@ The app-health banner appears above this card group only when the shared snapsho
 or critical issues.
 Keep the fixed browser WAF rule in INSTALL.md aligned with all nginx OwnTracks aliases.
 Never create zone-wide rules or replace a whole list. Confirm list operations before saving.
+Run automatic expiry on startup and periodically in the independent background worker.
+Use elapsed UTC hours from the original creation timestamp, including after a restart.
+Lock one due automatic row at a time and skip locked rows. Manual promotion and removal
+take the same lock. A manual decision always wins over later automatic attempts.
+Verify the exact address, ownership, list and item ID through the existing deletion client.
+Only delete the database row after confirmed absence. Retry failures and leave legacy rules
+alone. Never run cleanup from a login, Diagnostics page load or device request.
+Run `tests/test_cloudflare_waf.py` and `tests/test_owntracks_login_isolation.py` after changes.
+
 Cloudflare block/unblock controls should only create and remove app-managed rows in
 `cloudflare_ip_blocks`; do not touch unrelated Cloudflare rules. Validate manual IP entries before
 calling Cloudflare, require a block reason, show each reason in the blocked-IP table, and keep each

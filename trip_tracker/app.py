@@ -17,6 +17,7 @@ from trip_tracker.logging_config import configure_logging
 from trip_tracker.models import Base
 from trip_tracker.services.app_health import AppHealthMonitor
 from trip_tracker.services.backups import automatic_backup_scheduler
+from trip_tracker.services.block_expiry import block_expiry_scheduler
 from trip_tracker.services.gas_prices import gas_snapshot_scheduler
 from trip_tracker.services.runtime_status import build_runtime_status
 from trip_tracker.services.trip_processor import AutomaticTripProcessor
@@ -55,10 +56,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _app.state.gas_snapshot_task = asyncio.create_task(gas_snapshot_scheduler(settings))
     trip_processor.start()
     app_health_monitor.start()
+    expiry_task = asyncio.create_task(block_expiry_scheduler(settings))
     try:
         yield
     finally:
         logger.info("Stopping Trip Tracker app")
+        expiry_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await expiry_task
         gas_snapshot_task = getattr(_app.state, "gas_snapshot_task", None)
         if gas_snapshot_task is not None:
             gas_snapshot_task.cancel()
