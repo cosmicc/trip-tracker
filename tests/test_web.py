@@ -3139,6 +3139,7 @@ def test_diagnostics_cloudflare_block_buttons_create_and_remove_app_managed_bloc
 
         blocked_response = client.get("/diagnostics")
         assert "Cloudflare Blocked IPs" in blocked_response.text
+        assert "Permanent" in blocked_response.text
         assert "c" * 32 in blocked_response.text
         assert "Legacy zone rule" not in blocked_response.text
         assert 'aria-label="Unblock IP at Cloudflare"' in blocked_response.text
@@ -3234,6 +3235,25 @@ def test_diagnostics_manual_cloudflare_block_form_validates_and_records_reason(
         )
         assert "A+block+reason+is+required" in missing_reason_response.headers["location"]
         assert created_requests == []
+
+        # The manual form also promotes an existing automatic item to permanent.
+        created = datetime.now(UTC)
+        with session_factory() as db:
+            db.add(
+                CloudflareIPBlock(
+                    ip_address="198.51.100.77",
+                    cloudflare_rule_id=TEST_LIST_REFERENCE,
+                    source="automatic",
+                    created_at=created,
+                )
+            )
+            db.commit()
+        due = templates.env.filters["local_datetime"](created + timedelta(hours=24))
+        assert due in client.get("/diagnostics").text
+        with session_factory() as db:
+            db.scalar(select(CloudflareIPBlock)).created_at = created - timedelta(days=2)
+            db.commit()
+        assert "Removal pending" in client.get("/diagnostics").text
 
         block_response = client.post(
             "/diagnostics/cloudflare-blocks/block",

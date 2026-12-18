@@ -51,6 +51,7 @@ from trip_tracker.services.backups import (
     read_automatic_backup_content,
     restore_full_backup,
 )
+from trip_tracker.services.block_expiry import automatic_block_deadline
 from trip_tracker.services.cloudflare_blocks import (
     CloudflareBlockError,
     cloudflare_ip_blocking_configured,
@@ -1404,11 +1405,22 @@ def _confirm_credential_change(
 
 
 def _cloudflare_block_for_ip(db: Session, ip_address: str) -> CloudflareIPBlock | None:
-    """Return the app-managed Cloudflare block row for an IP, if present."""
+    """Serialize changes to an existing block with background expiry."""
 
     return db.scalar(
-        select(CloudflareIPBlock).where(CloudflareIPBlock.ip_address == ip_address).limit(1)
+        select(CloudflareIPBlock)
+        .where(CloudflareIPBlock.ip_address == ip_address)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+
+
+def _promote_manual_block(block: CloudflareIPBlock, reason: str) -> None:
+    """A manual decision supersedes automatic expiry, including concurrent insertions."""
+    block.source = "manual"
+    block.reason = reason
+    block.notes = f"Trip Tracker manual block: {reason}"
+    block.failure_count = None
 
 
 def _create_app_cloudflare_block(
@@ -1435,12 +1447,17 @@ def _create_app_cloudflare_block(
     ):
         raise CloudflareBlockError("Review the legacy or mismatched block in Cloudflare.")
 
-    # Return the database connection to the pool while the Lists API processes the write.
-    db.commit()
+    # Only an existing row needs a lock while Cloudflare confirms the item.
+    if existing_block is None:
+        db.commit()
     item = create_cloudflare_ip_block(normalized_ip, settings=active_settings)
     if existing_block is not None:
-        # An operator may have removed the remote item since the last backup.
-        existing_block.cloudflare_rule_id = item.rule_id
+        if existing_block.cloudflare_rule_id != item.rule_id:
+            # A recreated remote item gets a fresh lifetime, unlike a duplicate request.
+            existing_block.cloudflare_rule_id = item.rule_id
+            existing_block.created_at = datetime.now(UTC)
+        if source == "manual":
+            _promote_manual_block(existing_block, reason)
         db.commit()
         return existing_block
 
@@ -1461,6 +1478,9 @@ def _create_app_cloudflare_block(
         db.rollback()
         saved = _cloudflare_block_for_ip(db, normalized_ip)
         if saved is not None and saved.cloudflare_rule_id == item.rule_id:
+            if source == "manual":
+                _promote_manual_block(saved, reason)
+            db.commit()
             return saved
         raise CloudflareBlockError("Could not reconcile the Cloudflare list entry.") from None
     db.refresh(block)
@@ -2465,6 +2485,11 @@ def diagnostics(
             "login_failure_entries_page": login_failure_entries_page,
             "login_failure_ip_statuses": login_failure_ip_statuses,
             "cloudflare_ip_blocks": cloudflare_ip_blocks,
+            "block_deadlines": {
+                block.id: automatic_block_deadline(block, settings)
+                for block in cloudflare_ip_blocks
+            },
+            "block_check_time": datetime.now(UTC),
             "cloudflare_ip_blocks_page": cloudflare_ip_blocks_page,
             "cloudflare_ip_blocking_configured": cloudflare_ip_blocking_configured(settings),
             "passkeys": list_passkeys(db, settings),

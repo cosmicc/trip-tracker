@@ -1,3 +1,4 @@
+import logging
 from decimal import Decimal
 from functools import lru_cache
 from typing import Literal, Self
@@ -62,6 +63,7 @@ class Settings(BaseSettings):
     cloudflare_ip_list_id: str = ""
     cloudflare_ip_block_allowlist: str = ""
     cloudflare_auto_block_failed_login_attempts: int = Field(default=5, ge=1)
+    cloudflare_auto_block_hours: int = Field(default=24, ge=1, le=8760)
 
     pushover_enabled: bool = False
     pushover_token: str = ""
@@ -180,6 +182,18 @@ class Settings(BaseSettings):
         if len(value.encode("utf-8")) > 32:
             raise ValueError("OWNTRACKS_ENCRYPTION_KEY must be 32 UTF-8 bytes or fewer")
         return value
+
+    @field_validator("cloudflare_auto_block_hours", mode="wrap")
+    @classmethod
+    def validate_auto_block_hours(cls, value: object, handler: ValidatorFunctionWrapHandler) -> int:
+        """Keep device ingestion available even if the optional browser setting is invalid."""
+        try:
+            return handler(value)
+        except ValidationError:
+            logging.getLogger(__name__).warning(
+                "Invalid CLOUDFLARE_AUTO_BLOCK_HOURS, expected 1–8760. Using 24 hours."
+            )
+            return 24
 
     @field_validator("web_session_idle_seconds", "web_session_max_seconds", mode="wrap")
     @classmethod

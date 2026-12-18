@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.7 - 12.17.2026
+
+### Added
+- Automatic Cloudflare browser blocks expire after 24 hours by default. Configure the
+  lifetime with `CLOUDFLARE_AUTO_BLOCK_HOURS`. Diagnostics shows the deadline or removal status.
+
+### Changed
+- Existing automatic browser blocks use their original creation time. Cleanup starts on
+  deployment and retries pending removals in the background. Manual blocks remain permanent.
+- Deploy both 1.5.7 images. See [Portainer settings](INSTALL.md#automatic-block-expiry-in-157)
+  for the optional lifetime override. No database, WAF or OwnTracks changes are required.
+
+### Fixed
+- Submitting an automatic block through the manual form now makes it permanent and saves
+  the reason. Later automatic attempts cannot change a manual block into a temporary one.
+
 ## 1.5.6 - 12.17.2026
 
 ### Added

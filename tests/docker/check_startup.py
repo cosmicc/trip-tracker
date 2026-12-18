@@ -95,7 +95,7 @@ def check_startup(app: str, nginx: str) -> None:
                 "POSTGRES_DB": "trip_tracker",
             },
         )
-        start(
+        application = start(
             back,
             "ttapp",
             app,
@@ -115,6 +115,8 @@ def check_startup(app: str, nginx: str) -> None:
         )
         probe(front, "online")
         probe(back, "untrusted")
+        expiry_probe = Path(__file__).with_name("expiry_probe.py").read_text()
+        print(docker("exec", "-i", application, "python", "-", stdin=expiry_probe))
         assert docker("inspect", "--format", "{{.State.StartedAt}}", proxy) == started
         count = docker(
             "exec",

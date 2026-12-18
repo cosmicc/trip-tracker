@@ -158,6 +158,10 @@ backward-compatibility handling.
   Preserve legacy rule IDs and never edit unrelated entries.
 - Enforces `CLOUDFLARE_IP_BLOCK_ALLOWLIST` so trusted IPs/CIDRs are not blocked by the app, and
   records the block reason and manual/automatic source shown on Diagnostics
+- [block_expiry.py](trip_tracker/services/block_expiry.py) removes only due automatic browser
+  entries, using original creation time and `CLOUDFLARE_AUTO_BLOCK_HOURS` (default 24).
+  Keep manual blocks permanent. See the [web routes guide](.vscode/SKILL-api-and-web-routes.md)
+  for locking, ownership checks and retries.
 
 **[app_health.py](trip_tracker/services/app_health.py)** — App health and Pushover alerts
 - Builds the shared app-health snapshot used by Diagnostics and background notifications
@@ -292,7 +296,8 @@ dates. Manual trips are not restricted by those indexes.
   `GAS_SNAPSHOT_RUN_ON_STARTUP`, `CLOUDFLARE_IP_BLOCKING_ENABLED`, `CLOUDFLARE_API_TOKEN`,
   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_WEB_HOSTNAME`,
   `CLOUDFLARE_IP_LIST_ID`, `CLOUDFLARE_IP_BLOCK_ALLOWLIST`,
-  `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`, `PUSHOVER_ENABLED`, `PUSHOVER_TOKEN`,
+  `CLOUDFLARE_AUTO_BLOCK_FAILED_LOGIN_ATTEMPTS`, `CLOUDFLARE_AUTO_BLOCK_HOURS`,
+  `PUSHOVER_ENABLED`, `PUSHOVER_TOKEN`,
   `PUSHOVER_USER`, `PUSHOVER_APP_KEY`, `PUSHOVER_USER_KEY`, `PUSHOVER_DEVICE`,
   `PUSHOVER_PRIORITY`, `APP_HEALTH_MONITOR_INTERVAL_SECONDS`,
   `APP_HEALTH_REMINDER_INTERVAL_SECONDS`,
