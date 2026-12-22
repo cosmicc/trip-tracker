@@ -208,7 +208,7 @@ still receive machine-readable responses from the app.
 
 1. Keep a private backup and verify access to the deployment settings and current web password.
    Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
-   [1.5.7 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   [1.5.8 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
    and restrict direct access to both services to trusted workloads.
 2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
    existing installation, generate a replacement in a password manager without regenerating
@@ -526,9 +526,16 @@ commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both im
 in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
 ```
+
+**Upgrading from 1.5.7** requires only the two image changes above. Keep the same stack,
+database, volumes and settings. No schema migration is needed. After redeploying, check
+the version in the app and compare current-month mileage and reimbursement on Dashboard
+and Work Trips. Reload both pages after the background processor finishes its first pass.
+The first request for an uncached month may take longer. To roll back, set both tags back
+to `1.5.7` and redeploy the same stack. The in-memory summaries need no cleanup.
 
 From 1.5.6, keep the existing overlay, trusted subnet, token, WAF rule and OwnTracks settings.
 The two image updates enable [24-hour expiry](#automatic-block-expiry-in-157) by default.
@@ -575,8 +582,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -584,8 +591,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.7
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.7
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```

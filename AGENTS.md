@@ -692,6 +692,7 @@ These specialized guides help AI agents with common development tasks:
 - [README.md](README.md) — Project overview, setup, OwnTracks configuration, workflow
 - [INSTALL.md](INSTALL.md) — Docker, Ubuntu, Portainer installation guide
 - [CHANGELOG.md](CHANGELOG.md) — Release history and breaking changes
+- [MILESTONES.md](MILESTONES.md) — Remaining rollout checks and acceptance criteria
 - [pyproject.toml](pyproject.toml) — Dependencies and build configuration
 
 ### Monthly report submission and odometer continuity (1.5.3)

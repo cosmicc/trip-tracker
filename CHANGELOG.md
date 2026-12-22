@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.8 - Unreleased
+## 1.5.8 - 12.22.2026
 
 ### Added
 - Dashboard and Work Trips share per-process OwnTracks daily and monthly distance totals.

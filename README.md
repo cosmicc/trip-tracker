@@ -5,7 +5,7 @@ stores them in PostgreSQL, lets you review and edit generated waypoint work trip
 monthly mileage and expense PDF logs.
 
 Upgrading an existing deployment from 1.4.4 or earlier requires coordinated database, storage,
-service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.7.
+service, and image-name changes. Follow [UPGRADE-1.5.md](UPGRADE-1.5.md) before deploying 1.5.8.
 
 ## Current Scope
 
@@ -143,12 +143,12 @@ as database unavailable so the outage page can still start while the setting is 
 entrypoint is waiting before limp mode starts.
 
 Docker Swarm deployments use [docker-stack.yml](docker-stack.yml) instead of `docker-compose.yml`.
-Before deploying 1.5.7, [prepare the dedicated tunnel overlay](INSTALL.md#swarm-tunnel-network)
+Before deploying 1.5.8, [prepare the dedicated tunnel overlay](INSTALL.md#swarm-tunnel-network)
 once and update the stack file. Its fixed subnet keeps browser IP verification working when
 connectors change addresses. The `Build and publish Swarm images` GitHub workflow publishes versioned, `latest`, and
 commit-SHA app and nginx images to GHCR. Set `APP_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-app:1.5.7` and `NGINX_IMAGE` to
-`ghcr.io/cosmicc/trip-tracker-nginx:1.5.7` through Portainer or the shell, and deploy the base
+`ghcr.io/cosmicc/trip-tracker-app:1.5.8` and `NGINX_IMAGE` to
+`ghcr.io/cosmicc/trip-tracker-nginx:1.5.8` through Portainer or the shell, and deploy the base
 stack for remote PostgreSQL. Add
 [docker-stack.local-postgres.yml](docker-stack.local-postgres.yml) only when the bundled
 PostgreSQL service should be part of the Swarm stack. In Swarm, configure the Cloudflare Tunnel
@@ -194,7 +194,7 @@ internal container health checks.
 ## Browser sign-in
 
 **Upgrading from 1.5.3?** Read the [login upgrade steps](INSTALL.md#browser-login-and-upgrade)
-before deploying. Deploy both 1.5.7 images together.
+before deploying. Deploy both 1.5.8 images together.
 If you use IP blocking, [switch to the browser-only WAF rule](INSTALL.md#cloudflare-browser-blocks)
 and replace the old token before redeploying.
 All browsers must sign in again. OwnTracks keeps its existing URL, credentials and encryption key.
