@@ -3402,6 +3402,7 @@ def test_diagnostics_restores_retained_automatic_backup(monkeypatch, tmp_path) -
         web_login_username="admin",
         web_login_password="secret-password",
         automatic_backup_dir=str(tmp_path / "backups"),
+        automatic_backup_retention="coordinated",
     )
     monkeypatch.setattr("trip_tracker.web.auth.get_settings", lambda: settings)
     monkeypatch.setattr("trip_tracker.web.routes.get_settings", lambda: settings)
@@ -3432,6 +3433,7 @@ def test_diagnostics_restores_retained_automatic_backup(monkeypatch, tmp_path) -
             params={"filename": backup_result.backup_file.filename},
         )
         assert diagnostics_response.status_code == 200
+        assert "Coordinated. Cleanup requires storage approval" in diagnostics_response.text
         assert "Automatic Backups" in diagnostics_response.text
         assert backup_result.backup_file.reason == "startup"
         assert "trip-tracker-auto-backup-startup-20260620-120000Z.json.gz" == (

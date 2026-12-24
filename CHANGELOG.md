@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.6.0 - 12.23.2026
+
+### Added
+- Optional paused and coordinated automatic backup cleanup. Diagnostics shows the policy
+  and expired backup count. Coordinated mode requires a separate storage coordinator.
+
+### Changed
+- Startup, scheduled and emergency backups share one cleanup policy. Set
+  `AUTOMATIC_BACKUP_RETENTION` on the app service to opt in. The default remains
+  `standard`. No database migration or backup format change is required.
+
+### Fixed
+- With coordination enabled, cleanup defers when storage approval is unavailable,
+  stale or locked. The next approved backup recalculates retention under the lock.
+
 ## 1.5.8 - 12.22.2026
 
 ### Added

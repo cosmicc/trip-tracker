@@ -99,6 +99,7 @@ services:
       AUTOMATIC_BACKUPS_ENABLED: "${AUTOMATIC_BACKUPS_ENABLED:-true}"
       AUTOMATIC_BACKUP_DIR: "${AUTOMATIC_BACKUP_DIR:-/data/backups}"
       AUTOMATIC_BACKUP_RETRY_SECONDS: "${AUTOMATIC_BACKUP_RETRY_SECONDS:-60}"
+      AUTOMATIC_BACKUP_RETENTION: "${AUTOMATIC_BACKUP_RETENTION:-standard}"
     volumes:
       - ${HOST_DATA_DIR:-/var/lib/trip-tracker}:/data
       - ${HOST_BACKUP_DIR:-/var/lib/trip-tracker/backups}:/data/backups

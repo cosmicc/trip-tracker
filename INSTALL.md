@@ -160,6 +160,7 @@ POSTGRES_DATA_VOLUME=trip-tracker-postgres-data
 AUTOMATIC_BACKUPS_ENABLED=true
 AUTOMATIC_BACKUP_DIR=/data/backups
 AUTOMATIC_BACKUP_RETRY_SECONDS=60
+AUTOMATIC_BACKUP_RETENTION=standard
 MAX_BACKUP_RESTORE_BYTES=262144000
 LOG_LEVEL=info
 GAS_PRICE_SOURCE=aaa_current
@@ -208,7 +209,7 @@ still receive machine-readable responses from the app.
 
 1. Keep a private backup and verify access to the deployment settings and current web password.
    Deploy the updated `ttapp` **and** `ttnginx` together. For Swarm use the matching
-   [1.5.8 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
+   [1.6.0 images and stack settings](#docker-swarm-stack-deployment). Keep `ttapp` private
    and restrict direct access to both services to trusted workloads.
 2. Set `SECRET_KEY` to a unique random value. The first-install script generates one. For an
    existing installation, generate a replacement in a password manager without regenerating
@@ -526,9 +527,16 @@ commit-SHA tag. For [the login upgrade](#browser-login-and-upgrade), set both im
 in the existing Portainer stack.
 
 ```bash
-APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
-NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
+APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.6.0
+NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.6.0
 ```
+
+**Upgrading from 1.5.8** requires both 1.6.0 images. No database or backup format
+change is required. Add `AUTOMATIC_BACKUP_RETENTION` to `ttapp.environment` as
+shown under [Automatic backup cleanup](#automatic-backup-cleanup) to opt in.
+The default still prunes immediately. To roll back, wait for maintenance to end,
+remove the optional guard mount and setting, and redeploy both 1.5.8 tags.
+Older releases may delete expired files at startup.
 
 **Upgrading from 1.5.7** requires only the two image changes above. Keep the same stack,
 database, volumes and settings. No schema migration is needed. After redeploying, check
@@ -582,8 +590,8 @@ needed variables in the shell before deploying.
 Remote PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.6.0
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.6.0
 export DATABASE_URL=postgresql+psycopg://triptracker:url_encoded_password@central-db-host:5432/trip_tracker
 docker stack deploy -c docker-stack.yml trip-tracker
 ```
@@ -591,8 +599,8 @@ docker stack deploy -c docker-stack.yml trip-tracker
 Bundled PostgreSQL Swarm deployment:
 
 ```bash
-export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.5.8
-export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.5.8
+export APP_IMAGE=ghcr.io/cosmicc/trip-tracker-app:1.6.0
+export NGINX_IMAGE=ghcr.io/cosmicc/trip-tracker-nginx:1.6.0
 export DATABASE_URL=postgresql+psycopg://triptracker:your-db-password@postgres:5432/trip_tracker
 docker stack deploy -c docker-stack.yml -c docker-stack.local-postgres.yml trip-tracker
 ```
@@ -827,6 +835,7 @@ HOST_BACKUP_DIR=/var/lib/trip-tracker/backups
 AUTOMATIC_BACKUPS_ENABLED=true
 AUTOMATIC_BACKUP_DIR=/data/backups
 AUTOMATIC_BACKUP_RETRY_SECONDS=60
+AUTOMATIC_BACKUP_RETENTION=standard
 MAX_BACKUP_RESTORE_BYTES=262144000
 ```
 
@@ -1177,3 +1186,51 @@ You can encode a password without printing any other secrets:
 ```bash
 python3 -c 'from urllib.parse import quote; import getpass; print(quote(getpass.getpass(), safe=""))'
 ```
+
+## Automatic backup cleanup
+
+Set `AUTOMATIC_BACKUP_RETENTION` in the stack environment or Compose .env.
+Existing Portainer stacks must also pass the setting through to the app.
+For example, merge this into the existing service while preserving its other settings.
+
+```yaml
+services:
+  ttapp:
+    environment:
+      AUTOMATIC_BACKUP_RETENTION: "paused"
+```
+
+- `standard` (default) applies normal retention immediately after a successful backup.
+- `paused` skips all automatic pruning, including startup and emergency backups.
+  Use this during setup. Check available space regularly as files accumulate.
+- `coordinated` requires a fresh idle signal under a shared lock. If approval fails,
+  backup creation still succeeds. After release, the next successful backup recomputes
+  the newest four and one daily for each of the previous two days before pruning.
+  No independent cleanup timer runs. Check Diagnostics → Automatic Backups for
+  expired files. Review those files and save any needed copies before resuming.
+
+### Storage coordinator contract
+
+The app is a consumer only. A compatible producer is required separately.
+Mount a dedicated trusted directory read-only into each app task, for example
+`/mnt/backup-coordination:/run/trip-tracker-retention:ro` under `ttapp.volumes`.
+Keep it outside the backup tree. Do not expose host administration directories.
+Use synchronized clocks and Linux storage with verified cross-host flock exclusion
+and coherent reads. Avoid local-only locks or cached replicas.
+
+The coordinator owns a stable regular file named `guard` (0644, one link).
+It must never replace or unlink the file. Under an exclusive flock, write and
+flush exactly `idle <10-digit Unix seconds>\n` with a final LF only when safe.
+Refresh every minute. Before maintenance, stop idle updates, take the exclusive
+lock, wait for readers to drain, write and persist a non-idle state and retain
+exclusion through maintenance. On restart confirm the durable hold and worker
+state before issuing idle again. If exclusion or invalidation fails, block
+maintenance. Never simulate approval with an unconditional timer.
+
+The app takes a nonblocking shared flock before reading and holds it through the
+last deletion. Missing, malformed, future or at least 120-second-old signals
+defer cleanup. Validate lock contention in both directions on every eligible
+host with disposable data before activation. Verify backups accumulate during
+a hold and expired files clear on the next approved backup. If the lock test
+fails or storage can lose locks, use `paused`. Monitor space and investigate
+the producer, mount and clock if the backlog persists.

@@ -211,6 +211,10 @@ backward-compatibility handling.
   newest 4 recent automatic backups plus one daily backup for each of the prior 2 days
 - Pauses on shared-storage failures, including stale file handles, retries every
   `AUTOMATIC_BACKUP_RETRY_SECONDS`, and resumes the 6-hour schedule only after a successful backup
+- Route every automatic write through the configured `AUTOMATIC_BACKUP_RETENTION`
+  policy. Keep [the storage contract](INSTALL.md#storage-coordinator-contract) in sync with
+  `services/backup_retention.py`. Test with `pytest tests/test_backup_retention.py` and
+  run the full suite without a local .env. Never use a status check alone to permit pruning.
 - Require web login for backup downloads. Both restore forms require a private session,
   a CSRF token, the current password and typed `RESTORE` confirmation. Label startup-created
   backup rows as Startup.

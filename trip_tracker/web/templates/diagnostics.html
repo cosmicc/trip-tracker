@@ -820,6 +820,18 @@ Showing {{ pagination.first_item }}-{{ pagination.last_item }} of {{ pagination.
     <dl class="diagnostic-list backup-details">
       <dt>Backup Directory</dt>
       <dd>{{ automatic_backup_dir }}</dd>
+      {% if settings.automatic_backup_retention != "standard" %}
+      <dt>Backup cleanup</dt>
+      <dd>
+        {% if settings.automatic_backup_retention == "paused" %}
+          Paused. Monitor free space until cleanup resumes.
+        {% else %}
+          Coordinated. Cleanup requires storage approval after a successful backup.
+        {% endif %}
+        {% if pending_cleanup %}Cleanup deferred for {{ pending_cleanup }} expired
+        {{ "backup" if pending_cleanup == 1 else "backups" }}.{% endif %}
+      </dd>
+      {% endif %}
       <dt>Retention</dt>
       <dd>Newest 4 recent automatic backups plus one daily backup for each of the prior 2 days.</dd>
     </dl>

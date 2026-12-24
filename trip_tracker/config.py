@@ -13,6 +13,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from trip_tracker.services.backup_retention import RetentionMode
+
 LogLevel = Literal["debug", "info", "warning"]
 PRODUCTION_ENVIRONMENTS = {"prod", "production"}
 UNSAFE_SECRET_KEYS = {"", "change-me"}
@@ -110,6 +112,7 @@ class Settings(BaseSettings):
     max_backup_restore_bytes: int = Field(default=250 * 1024 * 1024, ge=1)
     automatic_backups_enabled: bool = True
     automatic_backup_dir: str = ""
+    automatic_backup_retention: RetentionMode = "standard"
     automatic_backup_retry_seconds: int = Field(default=60, ge=5)
     min_trip_miles: Decimal = Field(default=Decimal("0.10"), ge=Decimal("0"))
 

@@ -20,6 +20,7 @@ from sqlalchemy.sql.sqltypes import Date, DateTime, Numeric
 
 from trip_tracker import database
 from trip_tracker.models import Base, Site, WebAuthnChallenge, WebLoginThrottle, WebSession
+from trip_tracker.services.backup_retention import RetentionMode, pruning_allowed
 from trip_tracker.services.report_status import lock_report_writes
 from trip_tracker.services.timezone import datetime_to_local
 from trip_tracker.services.waypoints import owntracks_waypoints_export
@@ -103,6 +104,7 @@ class AutomaticBackupResult:
 
     backup_file: AutomaticBackupFile
     deleted_filenames: tuple[str, ...]
+    cleanup_deferred: bool = False
 
 
 def full_backup_filename(now: datetime | None = None) -> str:
@@ -202,6 +204,7 @@ def create_automatic_backup(
     *,
     now: datetime | None = None,
     reason: str = "scheduled",
+    retention: RetentionMode = "standard",
 ) -> AutomaticBackupResult:
     """Write one full-data automatic backup file and purge expired backups."""
 
@@ -216,11 +219,15 @@ def create_automatic_backup(
     if backup_file is None:
         raise BackupValidationError("Automatic backup could not be verified after writing.")
 
-    deleted_filenames = prune_automatic_backups(directory, now=current_dt)
-    return AutomaticBackupResult(backup_file=backup_file, deleted_filenames=deleted_filenames)
+    with pruning_allowed(retention) as allowed:
+        if not allowed:
+            logger.info("Automatic backup saved. Cleanup deferred by retention policy.")
+            return AutomaticBackupResult(backup_file, (), cleanup_deferred=True)
+        deleted = _prune_automatic_backups(directory, now=current_dt)
+        return AutomaticBackupResult(backup_file, deleted)
 
 
-def prune_automatic_backups(
+def _prune_automatic_backups(
     backup_directory: str | Path,
     *,
     now: datetime | None = None,
@@ -286,6 +293,7 @@ def run_automatic_backup_once(
         result = create_automatic_backup(
             db,
             application_settings.automatic_backup_dir,
+            retention=application_settings.automatic_backup_retention,
             reason=reason,
         )
 
@@ -493,6 +501,12 @@ def _write_private_file_atomically(destination: Path, content: bytes) -> None:
             temporary_path.unlink(missing_ok=True)
         except OSError:
             logger.warning("Could not remove temporary automatic backup path=%s", temporary_path)
+
+
+def pending_cleanup_count(backup_files: tuple[AutomaticBackupFile, ...]) -> int:
+    """Count expired files without acquiring a lock or mutating storage."""
+    retained = _retained_automatic_backup_filenames(backup_files, datetime.now(UTC))
+    return len(backup_files) - len(retained)
 
 
 def _retained_automatic_backup_filenames(

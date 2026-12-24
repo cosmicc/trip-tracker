@@ -48,6 +48,7 @@ from trip_tracker.services.backups import (
     create_automatic_backup,
     create_full_backup,
     list_automatic_backup_files,
+    pending_cleanup_count,
     read_automatic_backup_content,
     restore_full_backup,
 )
@@ -2290,14 +2291,12 @@ def diagnostics(
             "blocked": normalized_ip in blocked_ip_addresses if normalized_ip else False,
             "allowlisted": ip_is_allowlisted(normalized_ip, settings) if normalized_ip else False,
         }
-    automatic_backups = (
-        [
-            _serialize_automatic_backup(backup_file)
-            for backup_file in list_automatic_backup_files(settings.automatic_backup_dir)
-        ]
+    backup_files = (
+        list_automatic_backup_files(settings.automatic_backup_dir)
         if backup_restore_enabled and request_is_authenticated(request)
-        else []
+        else ()
     )
+    automatic_backups = [_serialize_automatic_backup(item) for item in backup_files]
     return templates.TemplateResponse(
         request,
         "diagnostics.html",
@@ -2368,6 +2367,7 @@ def diagnostics(
             "backup_restore_enabled": backup_restore_enabled,
             "automatic_backups_enabled": settings.automatic_backups_enabled,
             "automatic_backup_dir": settings.automatic_backup_dir,
+            "pending_cleanup": pending_cleanup_count(backup_files),
             "automatic_backups": automatic_backups,
             "backup_upload_max_mb": settings.max_backup_restore_bytes // (1024 * 1024),
         },
@@ -2944,6 +2944,7 @@ def emergency_rebuild_odometer(
             db,
             settings.automatic_backup_dir,
             reason="emergency",
+            retention=settings.automatic_backup_retention,
         )
         rebuild_result = emergency_rebuild_trip_odometers_to_manual_reading(
             db,

@@ -744,7 +744,10 @@ startup and then every 6 hours when `AUTOMATIC_BACKUPS_ENABLED=true`, are stored
 `AUTOMATIC_BACKUP_DIR` on the dedicated `HOST_BACKUP_DIR` bind mount, and retain the newest 4
 recent backups plus one daily backup for each of the prior 2 days. Storage failures, including
 stale file handles, retry every `AUTOMATIC_BACKUP_RETRY_SECONDS` until successful before the
-6-hour schedule resumes. Startup-created automatic backups use the startup filename prefix and
+6-hour schedule resumes. Pass the configured retention policy for emergency backups too.
+Keep cleanup status behind the existing Diagnostics access checks. See
+[backup cleanup](../INSTALL.md#automatic-backup-cleanup) for the lock protocol.
+Startup-created automatic backups use the startup filename prefix and
 Diagnostics labels them as Startup. The backup format is gzip-compressed JSON of durable SQLAlchemy app
 tables plus an OwnTracks waypoint export; it is not a raw PostgreSQL cluster, Docker volume, role,
 password, or host-log backup. Keep retained automatic-backup rows single-line friendly by

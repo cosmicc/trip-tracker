@@ -1723,6 +1723,11 @@ td input[type="text"] {
   margin-top: 14px;
 }
 
+.diagnostic-list.backup-details dd {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
 .backup-subsection {
   margin-top: 18px;
   padding-top: 18px;
